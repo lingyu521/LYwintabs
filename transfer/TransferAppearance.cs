@@ -122,54 +122,42 @@ internal sealed class TransferAction : Button
         Glyph = glyph;
         this.navigation = navigation;
         Text = text;
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
         FlatStyle = FlatStyle.Flat;
         FlatAppearance.BorderSize = 0;
         SetStyle(ControlStyles.SupportsTransparentBackColor, false);
         SetStyle(ControlStyles.Opaque | ControlStyles.OptimizedDoubleBuffer |
             ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
         Cursor = Cursors.Hand;
-        FitContent();
     }
 
     public override Size GetPreferredSize(Size proposedSize)
     {
+        Size title = MeasureTitle();
         int iconSpace = Glyph == TransferGlyph.None ? 0 : Logical(23);
-        return new Size(Math.Max(Logical(navigation ? 110 : 46), MeasureTitle() + iconSpace + Logical(20)),
-            Logical(navigation ? 38 : 34));
-    }
-
-    protected override void OnTextChanged(EventArgs e)
-    {
-        base.OnTextChanged(e);
-        FitContent();
-    }
-
-    protected override void OnFontChanged(EventArgs e)
-    {
-        base.OnFontChanged(e);
-        FitContent();
+        return new Size(Math.Max(Logical(navigation ? 110 : 46), title.Width + iconSpace + Logical(navigation ? 22 : 20)),
+            Math.Max(Logical(navigation ? 38 : 34), title.Height + Logical(10)));
     }
 
     protected override void OnDpiChangedAfterParent(EventArgs e)
     {
         base.OnDpiChangedAfterParent(e);
-        FitContent();
+        Parent?.PerformLayout(this, nameof(PreferredSize));
+        Invalidate();
     }
 
-    private void FitContent()
-    {
-        Size preferred = GetPreferredSize(Size.Empty);
-        MinimumSize = preferred;
-        Size = preferred;
-    }
-
-    private int MeasureTitle()
+    private Size MeasureTitle(IDeviceContext? context = null)
     {
         var options = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
-        int measured = TextRenderer.MeasureText(Text, Font, Size.Empty, options).Width;
-        // The Windows font fallback can draw CJK characters wider than the selected font reports.
-        int ideographWidth = (int)Math.Ceiling(Font.SizeInPoints * DeviceDpi / 72f);
-        return Math.Max(measured, ideographWidth * Text.Count(character => character >= '\u2E80'));
+        Control? measuringControl = IsHandleCreated ? this : Parent;
+        using var graphics = context is null && measuringControl?.IsHandleCreated == true ? measuringControl.CreateGraphics() : null;
+        context ??= graphics;
+        // WinForms already rescales Font on DPI changes. Measure with the same
+        // renderer as OnPaint so fallback glyphs follow the current device font.
+        return context is null
+            ? TextRenderer.MeasureText(Text, Font, Size.Empty, options)
+            : TextRenderer.MeasureText(context, Text, Font, Size.Empty, options);
     }
 
     protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
@@ -190,7 +178,7 @@ internal sealed class TransferAction : Button
         bool left = TextAlign == ContentAlignment.MiddleLeft;
         int iconSize = Glyph == TransferGlyph.None ? 0 : Logical(16);
         int offset = iconSize == 0 ? 0 : iconSize + Logical(7);
-        int textWidth = MeasureTitle();
+        int textWidth = MeasureTitle(e.Graphics).Width;
         int start = left ? Logical(14) : Math.Max(Logical(7), (bounds.Width - textWidth - offset) / 2);
         if (active)
         {
@@ -201,7 +189,8 @@ internal sealed class TransferAction : Button
             TransferDrawing.DrawGlyph(e.Graphics, Glyph, new Rectangle(start, (bounds.Height - iconSize) / 2, iconSize, iconSize), ink);
         int textX = start + offset;
         int available = Math.Max(0, bounds.Width - textX - Logical(5));
-        TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(textX, 0, available, bounds.Height), ink, flags);
+        if (available > 0)
+            TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(textX, 0, available, bounds.Height), ink, flags);
         if (Enabled && (hovered || (Focused && ShowFocusCues)))
         {
             using var pen = new Pen(ink);
@@ -214,7 +203,7 @@ internal sealed class TransferAction : Button
             }
             else
             {
-                int underline = (bounds.Height + Font.Height) / 2;
+                int underline = (bounds.Height + (int)Math.Ceiling(Font.GetHeight(e.Graphics))) / 2;
                 e.Graphics.DrawLine(pen, textX, underline, textX + Math.Min(available, textWidth), underline);
             }
         }
@@ -254,6 +243,7 @@ internal readonly record struct TransferListRow(string Title, string? Detail, Tr
 
 internal sealed class TransferList : ListBox
 {
+    internal const int SingleLineRowHeight = 32;
     private readonly bool twoLines;
     private Font? detailFont;
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -269,13 +259,20 @@ internal sealed class TransferList : ListBox
         BorderStyle = BorderStyle.None;
         IntegralHeight = false;
         DrawMode = DrawMode.OwnerDrawFixed;
-        ItemHeight = twoLines ? 50 : 32;
+        ItemHeight = twoLines ? 50 : SingleLineRowHeight;
     }
 
     protected override void OnDpiChangedAfterParent(EventArgs e)
     {
         base.OnDpiChangedAfterParent(e);
-        ItemHeight = Logical(twoLines ? 50 : 32);
+        ItemHeight = Logical(twoLines ? 50 : SingleLineRowHeight);
+        Invalidate();
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        ItemHeight = Logical(twoLines ? 50 : SingleLineRowHeight);
     }
 
     protected override void OnFontChanged(EventArgs e)
@@ -321,12 +318,14 @@ internal sealed class TransferList : ListBox
         if (twoLines && row.Detail is not null)
         {
             detailFont ??= new Font(Font.FontFamily, Math.Max(9, Font.Size - 1));
-            int stackHeight = Font.Height + detailFont.Height;
+            int titleHeight = (int)Math.Ceiling(Font.GetHeight(e.Graphics));
+            int detailHeight = (int)Math.Ceiling(detailFont.GetHeight(e.Graphics));
+            int stackHeight = titleHeight + detailHeight;
             bounds.Y += (bounds.Height - stackHeight) / 2;
-            bounds.Height = Font.Height;
+            bounds.Height = titleHeight;
             TextRenderer.DrawText(e.Graphics, row.Title, Font, bounds, Palette.Text, flags);
             bounds.Y += bounds.Height;
-            bounds.Height = detailFont.Height;
+            bounds.Height = detailHeight;
             TextRenderer.DrawText(e.Graphics, row.Detail, detailFont, bounds, Palette.Muted, flags);
         }
         else

@@ -67,6 +67,7 @@
     <ClInclude Include="WindowsTheme.h" />
     <None Include="ExplorerExtension.def" />
     <ResourceCompile Include="..\app\LYwintabs.rc" />
+    <ResourceCompile Include="ExplorerVersion.rc" />
     <Image Include="..\app\LYwintabs.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

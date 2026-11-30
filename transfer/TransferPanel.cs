@@ -9,6 +9,9 @@ namespace LYwintabs.Transfer;
 
 internal sealed class TransferPanel : Form
 {
+    private const int SidebarWidth = 168;
+    private const int MinimumNearbyDeviceRows = 5;
+    private static readonly Size MinimumContentSize = new(672, 620);
     private const string PanelProperty = "LYwintabs.Transfer.Panel";
     private static readonly uint activateMessage = RegisterWindowMessage("LYwintabs.Transfer.Activate");
     private readonly LanNode node;
@@ -22,15 +25,35 @@ internal sealed class TransferPanel : Form
     private readonly Button saveNickname = Action("保存昵称");
     private readonly Panel receivePage = Page("ReceivePage");
     private readonly Panel sendPage = Page("SendPage");
+    private readonly Panel historyPage = Page("HistoryPage");
     private readonly Panel settingsPage = Page("SettingsPage");
     private readonly Panel pageHost = new() { Dock = DockStyle.Fill };
+    private readonly Panel sidebar;
+    private readonly TableLayoutPanel rail;
+    private readonly Label brand;
+    private readonly Label sidebarTitle;
+    private readonly TransferViewport mainViewport;
     private readonly TransferAction receiveNav = Navigation("接收", "ReceiveNav", TransferGlyph.Receive);
     private readonly TransferAction sendNav = Navigation("发送", "SendNav", TransferGlyph.Send);
+    private readonly TransferAction historyNav = Navigation("传输记录", "HistoryNav", TransferGlyph.File);
     private readonly TransferAction settingsNav = Navigation("设置", "SettingsNav", TransferGlyph.Settings);
-    private readonly Label advertisedName = new() { AutoSize = true, Margin = new Padding(0, 12, 0, 8) };
+    private readonly Label advertisedName = new()
+    {
+        AutoEllipsis = true, Dock = DockStyle.Top, TextAlign = ContentAlignment.MiddleCenter
+    };
+    private readonly ReceiveSignal receiveSignal;
     private readonly TransferList devices = new("附近设备");
+    private readonly TransferCard deviceCard;
     private readonly TransferList files = new("待发送文件");
     private readonly TransferList offered = new("待接收文件", twoLines: true);
+    private readonly TransferList historyList = new("传输记录列表", twoLines: true) { Name = "HistoryList" };
+    private readonly TransferAction receivedHistory = Action("已接收");
+    private readonly TransferAction sentHistory = Action("已发送");
+    private readonly TransferAction showHistoryFile = Action("在资源管理器中定位", TransferGlyph.Folder);
+    private readonly TextBox historyPath = new() { AccessibleName = "文件位置", Name = "HistoryPath", ReadOnly = true, Dock = DockStyle.Fill };
+    private readonly Label historyEmpty = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
+    private readonly Label historyNotice = new() { Dock = DockStyle.Fill, AutoSize = true };
+    private readonly TransferHistory history;
     private readonly Label incomingTitle = new() { AutoSize = true };
     private readonly Label listening = new() { AutoSize = true };
     private readonly Label network = new() { AutoSize = true, Visible = false };
@@ -81,64 +104,78 @@ internal sealed class TransferPanel : Form
     private bool stopped;
     private bool exitRequested;
     private int incomingUpdateQueued;
+    private TransferStatus? loggedFailure;
+    private CompletedTransferFile[] historyItems = [];
+    private int historyRevision;
+    private int displayedHistoryRevision = -1;
+    private bool historyLoading;
+    private bool locatingHistoryFile;
+    private bool showingSentHistory;
+    private volatile bool historyWriteFailed;
     internal event Action? InterfaceLanguageChanged;
 
     public TransferPanel(LanNode node, DeviceNickname nicknameStore, EventWaitHandle showRequest, EventWaitHandle closeRequest,
-        TransferColors? appearance = null)
+        TransferColors? appearance = null, TransferHistory? history = null)
     {
         this.node = node;
         this.nicknameStore = nicknameStore;
         this.showRequest = showRequest;
         this.closeRequest = closeRequest;
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        this.history = history ?? new TransferHistory(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LYwintabs", "Transfer"));
         colors = appearance ?? TransferColors.FromWindows();
         Text = "局域网互传 · LYwintabs";
         Font = bodyFont;
-        ClientSize = new Size(750, 524);
-        MinimumSize = new Size(700, 495);
+        ClientSize = new Size(750, 640);
+        MinimumSize = SizeFromClientSize(MinimumContentSize);
         StartPosition = FormStartPosition.CenterScreen;
-        AutoScaleMode = AutoScaleMode.Dpi;
 
         BackColor = colors.Surface;
         ForeColor = colors.Text;
-        var shell = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
-        shell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 168));
-        shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        shell.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        var brand = new Label
+        brand = new Label
         {
-            Text = "LYwintabs", Font = brandFont, AutoSize = false, Dock = DockStyle.Top,
-            Height = 31, Margin = new Padding(12, 0, 0, 0)
+            Text = "LYwintabs", Font = brandFont, Dock = DockStyle.Top, AutoEllipsis = true
         };
-        var panelTitle = new Label { Text = "局域网互传", ForeColor = colors.Muted, AutoSize = true, Margin = new Padding(12, 0, 0, 22) };
-        var rail = Stack(0, brand, panelTitle, receiveNav, sendNav, settingsNav, new Panel());
-        rail.Padding = new Padding(15, 29, 14, 10);
+        sidebarTitle = new Label
+        {
+            Text = "局域网互传", ForeColor = colors.Muted, Dock = DockStyle.Top, AutoEllipsis = true
+        };
+        rail = Stack(0, brand, sidebarTitle, receiveNav, sendNav, historyNav, settingsNav, new Panel());
         rail.BackColor = colors.Sidebar;
-        rail.RowStyles[5] = new RowStyle(SizeType.Percent, 100);
-        var sidebar = new Panel { Dock = DockStyle.Fill, BackColor = colors.Edge, Padding = new Padding(0, 0, 1, 0), Margin = Padding.Empty };
-        sidebar.Controls.Add(rail);
-        shell.Controls.Add(sidebar, 0, 0);
+        rail.RowStyles[6] = new RowStyle(SizeType.Percent, 100);
+        sidebar = new Panel
+        {
+            Dock = DockStyle.Left, BackColor = colors.Edge, Margin = Padding.Empty, Width = SidebarWidth, Name = "TransferSidebar"
+        };
+        sidebar.Controls.Add(new TransferViewport(rail, new Size(0, 245)));
 
-        pageHost.Controls.AddRange([receivePage, sendPage, settingsPage]);
+        pageHost.Controls.AddRange([receivePage, sendPage, historyPage, settingsPage]);
         var layout = Stack(28, pageHost, progress, Row(pauseReceive, cancel), status);
         layout.RowStyles[0] = new RowStyle(SizeType.Percent, 100);
         layout.RowStyles[3] = new RowStyle(SizeType.AutoSize);
         status.AutoSize = true;
         status.MinimumSize = new Size(0, 23);
         status.Margin = new Padding(0, 7, 0, 0);
-        shell.Controls.Add(layout, 1, 0);
-        Controls.Add(shell);
+        mainViewport = new TransferViewport(layout, new Size(MinimumContentSize.Width - SidebarWidth, MinimumContentSize.Height))
+        {
+            Name = "TransferViewport"
+        };
+        Controls.Add(mainViewport);
+        Controls.Add(sidebar);
 
         advertisedName.Font = deviceFont;
-        advertisedName.MaximumSize = new Size(398, 0);
-        advertisedName.TextAlign = ContentAlignment.MiddleCenter;
-        advertisedName.Anchor = listening.Anchor = network.Anchor = networkToggle.Anchor = AnchorStyles.None;
+        listening.Anchor = network.Anchor = networkToggle.Anchor = AnchorStyles.None;
         network.MaximumSize = new Size(398, 0);
         network.TextAlign = ContentAlignment.MiddleCenter;
         listening.ForeColor = network.ForeColor = colors.Muted;
         listening.Margin = new Padding(0, 1, 0, 0);
         networkToggle.ForeColor = colors.Accent;
         openSaved.Visible = false;
-        var hero = Stack(8, new Panel(), new ReceiveSignal(colors), advertisedName, listening, new Panel());
+        receiveSignal = new ReceiveSignal(colors);
+        var hero = Stack(8, new Panel(), receiveSignal, advertisedName, listening, new Panel());
         hero.BackColor = colors.Panel;
         hero.RowStyles[0] = new RowStyle(SizeType.Percent, 45);
         hero.RowStyles[4] = new RowStyle(SizeType.Percent, 55);
@@ -162,11 +199,23 @@ internal sealed class TransferPanel : Form
         remove.Visible = false;
         addressRow = Row(address, connect);
         addressRow.Visible = false;
-        var deviceCard = Card(devices, hint: deviceHint);
+        deviceCard = Card(devices, hint: deviceHint);
         var sendLayout = Stack(0, Heading("发送文件"), AlignActions(fileCount, addFiles, addFolder, remove), queueCard,
             AlignActions(deviceCount, discover, manualAddress), deviceSearch, addressRow, deviceCard, AlignActions(null, send));
         sendLayout.RowStyles[6] = new RowStyle(SizeType.Percent, 100);
         sendPage.Controls.Add(sendLayout);
+
+        var historyLayout = Stack(0, Heading("传输记录"), Row(receivedHistory, sentHistory),
+            Card(historyList, hint: historyEmpty), historyPath, AlignActions(null, showHistoryFile), historyNotice);
+        historyLayout.RowStyles[2] = new RowStyle(SizeType.Percent, 100);
+        historyPage.Controls.Add(historyLayout);
+        historyPath.Margin = new Padding(0, 0, 0, 4);
+        showHistoryFile.Enabled = false;
+        historyEmpty.BackColor = colors.Panel;
+        historyEmpty.ForeColor = historyNotice.ForeColor = colors.Muted;
+        historyList.Present = item => item is CompletedTransferFile file ? new(file.ToString(),
+            $"{file.CompletedAt.ToLocalTime():g}  ·  {file.PeerAlias}  ·  {FormatBytes(file.Size)}", TransferGlyph.File) : default;
+        RenderHistory();
 
         var nicknameLabel = new Label { Text = "设备昵称", AutoSize = true, Font = brandFont };
         var nicknameHint = new Label { Text = "留空时使用域账户显示名称或计算机名。", AutoSize = true, Margin = new Padding(0, 7, 0, 0), ForeColor = colors.Muted };
@@ -176,7 +225,7 @@ internal sealed class TransferPanel : Form
         var settings = Stack(0, Heading("互传设置"), nicknameGroup, folderGroup, new Panel());
         settings.RowStyles[3] = new RowStyle(SizeType.Percent, 100);
         settingsPage.Controls.Add(settings);
-        foreach (var list in new[] { devices, files, offered })
+        foreach (var list in new[] { devices, files, offered, historyList })
         {
             list.Palette = colors;
             list.BackColor = colors.Panel;
@@ -190,13 +239,13 @@ internal sealed class TransferPanel : Form
         offered.DisplayMember = nameof(TransferFileOffer.Name);
         dropHint.BackColor = deviceHint.BackColor = colors.Panel;
         dropHint.ForeColor = deviceHint.ForeColor = colors.Muted;
-        foreach (var box in new[] { address, nickname, deviceSearch })
+        foreach (var box in new[] { address, nickname, deviceSearch, historyPath })
         {
             box.BorderStyle = BorderStyle.FixedSingle;
             box.BackColor = colors.Panel;
             box.ForeColor = colors.Text;
         }
-        foreach (var button in new[] { send, accept, saveNickname, addFiles, addFolder, chooseDestination, openSaved })
+        foreach (var button in new[] { send, accept, saveNickname, addFiles, addFolder, chooseDestination, openSaved, showHistoryFile })
             button.ForeColor = colors.Accent;
         foreach (var label in new[] { status, fileCount, destination })
             label.ForeColor = colors.Muted;
@@ -208,7 +257,20 @@ internal sealed class TransferPanel : Form
         }
         receiveNav.Click += (_, _) => ShowPage(receivePage);
         sendNav.Click += (_, _) => ShowPage(sendPage);
+        historyNav.Click += async (_, _) =>
+        {
+            ShowPage(historyPage);
+            await RefreshHistoryAsync(force: true);
+        };
         settingsNav.Click += (_, _) => ShowPage(settingsPage);
+        receivedHistory.Click += (_, _) => SelectHistory(false);
+        sentHistory.Click += (_, _) => SelectHistory(true);
+        historyList.SelectedIndexChanged += (_, _) => UpdateHistorySelection();
+        showHistoryFile.Click += async (_, _) => await RevealHistoryFileAsync();
+        historyList.MouseDoubleClick += async (_, e) =>
+        {
+            if (historyList.IndexFromPoint(e.Location) != ListBox.NoMatches) await RevealHistoryFileAsync();
+        };
         networkToggle.Click += (_, _) =>
         {
             networkExpanded = !networkExpanded;
@@ -222,12 +284,14 @@ internal sealed class TransferPanel : Form
         Shown += async (_, _) => await StartListeningAsync();
         FormClosing += ClosePanel;
         node.Changed += OnNodeChanged;
-        refresh.Tick += (_, _) =>
+        node.FileCompleted += RecordHistory;
+        refresh.Tick += async (_, _) =>
         {
             RefreshLanguage();
             UpdateControls();
             if (showRequest.WaitOne(0) && !shuttingDown) ShowPanel();
             if (closeRequest.WaitOne(0) && !IsBusy) RequestExit();
+            if (!shuttingDown && historyPage.Visible) await RefreshHistoryAsync();
         };
         deviceSearch.TextChanged += (_, _) => { RefreshDeviceList(); UpdateActions(); };
         connect.Click += async (_, _) => await ConnectAsync();
@@ -294,9 +358,20 @@ internal sealed class TransferPanel : Form
             if (devices.SelectedItem is not PeerItem item || IsBusy || files.Items.Count == 0) return;
             var paths = files.Items.Cast<SendItem>().Select(file => file.Path).ToArray();
             sending = true;
-            await RunAsync(() => node.SendAsync(item.Peer, paths));
-            sending = false;
-            UpdateControls();
+            try
+            {
+                bool batchCompleted = false;
+                await RunAsync(async () =>
+                {
+                    batchCompleted = await node.SendBatchAsync(item.Peer, paths);
+                });
+                if (batchCompleted && !IsDisposed) files.Items.Clear();
+            }
+            finally
+            {
+                sending = false;
+                if (!IsDisposed && !shuttingDown) UpdateControls();
+            }
         };
         accept.Click += (_, _) => Decide(true);
         reject.Click += (_, _) => Decide(false);
@@ -327,6 +402,7 @@ internal sealed class TransferPanel : Form
             catch (Exception ex) { notice = ex.Message; UpdateControls(); }
         };
         UpdateControls();
+        ResumeLayout(performLayout: true);
     }
 
     private bool IsBusy => starting || sending || node.IsBusy;
@@ -335,6 +411,7 @@ internal sealed class TransferPanel : Form
     {
         if (refresh.Enabled || shuttingDown) return;
         refresh.Start();
+        TransferStartupStep? failureStep = null;
         try
         {
             try { nickname.Text = await Task.Run(nicknameStore.Read); }
@@ -348,11 +425,18 @@ internal sealed class TransferPanel : Form
             }
             await Task.Run(async () =>
             {
+                failureStep = TransferStartupStep.UpdateAlias;
                 await node.UpdateAliasAsync(alias);
-                await node.StartAsync();
+                failureStep = null;
+                await node.StartAsync(CancellationToken.None, step => failureStep = step);
             });
+            DiagnosticLog.Record("listen_ready");
         }
-        catch (Exception ex) { notice = ex.Message; }
+        catch (Exception ex)
+        {
+            DiagnosticLog.RecordListenerFailure(ex, failureStep);
+            notice = ex.Message;
+        }
         finally { starting = false; UpdateControls(); }
     }
 
@@ -361,6 +445,7 @@ internal sealed class TransferPanel : Form
         RefreshLanguage();
         if (!Visible) Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        FitWindowToMonitor();
         if (!SetForegroundWindow(Handle)) BringToFront();
         UpdateControls();
     }
@@ -369,6 +454,7 @@ internal sealed class TransferPanel : Form
     {
         if (!TransferLanguage.Refresh()) return;
         translateControls();
+        RenderHistoryHint();
         if (automaticNickname is not null) nickname.PlaceholderText = automaticNickname;
         networkToggle.Text = Translate(networkExpanded ? "收起连接信息" : "连接信息");
         listening.Tag = null;
@@ -388,6 +474,12 @@ internal sealed class TransferPanel : Form
             UpdateControls();
             return;
         }
+        ExitIfIdle();
+    }
+
+    internal void ExitIfIdle()
+    {
+        if (shuttingDown || IsBusy) return;
         exitRequested = true;
         Close();
     }
@@ -408,17 +500,119 @@ internal sealed class TransferPanel : Form
     {
         receivePage.Visible = selected == receivePage;
         sendPage.Visible = selected == sendPage;
+        historyPage.Visible = selected == historyPage;
         settingsPage.Visible = selected == settingsPage;
         receiveNav.Active = selected == receivePage;
         sendNav.Active = selected == sendPage;
+        historyNav.Active = selected == historyPage;
         settingsNav.Active = selected == settingsPage;
+        mainViewport.AutoScrollPosition = Point.Empty;
         UpdateNavigationDescriptions();
     }
 
     private void UpdateNavigationDescriptions()
     {
-        foreach (var button in new[] { receiveNav, sendNav, settingsNav })
+        foreach (var button in new[] { receiveNav, sendNav, historyNav, settingsNav })
             button.AccessibleDescription = button.Active ? Translate("当前页面") : "";
+    }
+
+    private void RecordHistory(CompletedTransferFile entry)
+    {
+        try { history.Append(entry); }
+        catch (Exception ex) when (TransferHistory.IsStorageError(ex)) { historyWriteFailed = true; }
+        finally { Interlocked.Increment(ref historyRevision); }
+    }
+
+    private async Task RefreshHistoryAsync(bool force = false)
+    {
+        int revision = Volatile.Read(ref historyRevision);
+        if (historyLoading || (!force && displayedHistoryRevision == revision)) return;
+        historyLoading = true;
+        try
+        {
+            var records = await Task.Run(history.Read);
+            if (IsDisposed) return;
+            historyItems = records;
+            RenderHistory();
+            historyNotice.Text = historyWriteFailed ? Translate("部分传输记录未能保存。") : "";
+        }
+        catch (Exception ex) when (TransferHistory.IsStorageError(ex))
+        {
+            if (!IsDisposed) historyNotice.Text = Translate("无法读取传输记录。");
+        }
+        finally
+        {
+            displayedHistoryRevision = revision;
+            historyLoading = false;
+        }
+    }
+
+    private void SelectHistory(bool sent)
+    {
+        if (showingSentHistory == sent) return;
+        showingSentHistory = sent;
+        historyNotice.Text = historyWriteFailed ? Translate("部分传输记录未能保存。") : "";
+        RenderHistory();
+    }
+
+    private void RenderHistory()
+    {
+        var selection = historyList.SelectedItem as CompletedTransferFile;
+        historyList.BeginUpdate();
+        try
+        {
+            historyList.Items.Clear();
+            historyList.Items.AddRange(historyItems.Where(entry => entry.Sent == showingSentHistory).ToArray());
+            if (selection is not null && historyList.Items.Contains(selection)) historyList.SelectedItem = selection;
+            else if (historyList.Items.Count != 0) historyList.SelectedIndex = 0;
+        }
+        finally { historyList.EndUpdate(); }
+        receivedHistory.Active = !showingSentHistory;
+        sentHistory.Active = showingSentHistory;
+        RenderHistoryHint();
+        UpdateHistorySelection();
+    }
+
+    private void RenderHistoryHint()
+    {
+        historyEmpty.Text = Translate(showingSentHistory ? "暂无已发送文件" : "暂无已接收文件");
+        historyEmpty.Visible = historyList.Items.Count == 0;
+        receivedHistory.AccessibleDescription = receivedHistory.Active ? Translate("当前列表") : "";
+        sentHistory.AccessibleDescription = sentHistory.Active ? Translate("当前列表") : "";
+    }
+
+    private void UpdateHistorySelection()
+    {
+        var entry = historyList.SelectedItem as CompletedTransferFile;
+        historyPath.Text = entry?.LocalPath ?? "";
+        showHistoryFile.Enabled = entry is not null && !locatingHistoryFile;
+    }
+
+    private async Task RevealHistoryFileAsync()
+    {
+        if (!showHistoryFile.Enabled || historyList.SelectedItem is not CompletedTransferFile entry) return;
+        locatingHistoryFile = true;
+        showHistoryFile.Enabled = false;
+        try
+        {
+            var opened = await TransferHistory.RevealAsync(entry.LocalPath);
+            if (IsDisposed || !Equals(historyList.SelectedItem, entry)) return;
+            historyNotice.Text = opened switch
+            {
+                HistoryLocation.OpenedFolder => Translate("文件已不在原位置，已打开原目录。"),
+                HistoryLocation.Missing => Translate("文件和原目录均不可用。"),
+                _ => ""
+            };
+        }
+        catch (Exception ex) when (TransferHistory.IsStorageError(ex) || ex is COMException or System.ComponentModel.Win32Exception)
+        {
+            if (!IsDisposed) historyNotice.Text = Translate("无法在资源管理器中定位该文件。");
+        }
+        finally
+        {
+            locatingHistoryFile = false;
+            if (!IsDisposed) UpdateHistorySelection();
+        }
     }
 
     private Label Heading(string text) => new()
@@ -467,7 +661,7 @@ internal sealed class TransferPanel : Form
         var bar = new TableLayoutPanel
         {
             ColumnCount = 2, RowCount = 1, Dock = DockStyle.Fill,
-            Margin = Padding.Empty, AutoSize = true
+            Margin = Padding.Empty, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink
         };
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -480,13 +674,18 @@ internal sealed class TransferPanel : Form
         }
         var buttons = Row(actions.Reverse().ToArray());
         buttons.FlowDirection = FlowDirection.RightToLeft;
+        buttons.WrapContents = false;
         bar.Controls.Add(buttons, 1, 0);
         return bar;
     }
 
     private static FlowLayoutPanel Row(params Control[] controls)
     {
-        var row = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = Padding.Empty, WrapContents = false };
+        var row = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = Padding.Empty, WrapContents = true
+        };
         row.Controls.AddRange(controls);
         return row;
     }
@@ -568,7 +767,11 @@ internal sealed class TransferPanel : Form
         notice = null;
         UpdateControls();
         try { await Task.Run(operation); }
-        catch (Exception ex) { notice = ex.Message; }
+        catch (Exception ex)
+        {
+            DiagnosticLog.Record("operation_failed", ex);
+            notice = ex.Message;
+        }
         if (!IsDisposed && !shuttingDown) UpdateControls();
     }
 
@@ -647,6 +850,11 @@ internal sealed class TransferPanel : Form
 
     private void OnNodeChanged(object? sender, EventArgs e)
     {
+        var current = node.Status;
+        if (current.Phase == TransferPhase.Failed &&
+            !ReferenceEquals(Interlocked.Exchange(ref loggedFailure, current), current))
+            DiagnosticLog.Record("operation_failed");
+
         if (node.PendingIncoming?.RequestId == Volatile.Read(ref offerId) || !IsHandleCreated ||
             Interlocked.CompareExchange(ref incomingUpdateQueued, 1, 0) != 0) return;
         try
@@ -830,6 +1038,7 @@ internal sealed class TransferPanel : Form
         if (disposing)
         {
             node.Changed -= OnNodeChanged;
+            node.FileCompleted -= RecordHistory;
             DismissIncomingPrompt();
             refresh.Dispose();
         }
@@ -853,6 +1062,50 @@ internal sealed class TransferPanel : Form
             int enabled = 1;
             _ = DwmSetWindowAttribute(Handle, useImmersiveDarkMode, ref enabled, sizeof(int));
         }
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        FitWindowToMonitor();
+        base.OnShown(e);
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        if (IsHandleCreated) BeginInvoke(FitWindowToMonitor);
+    }
+
+    private void FitWindowToMonitor()
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        // The background process can create the window before it is displayed.
+        // Resolve fixed metrics from the display's current DPI after WinForms scales.
+        SuspendLayout();
+        rail.SuspendLayout();
+        try
+        {
+            sidebar.Width = LogicalToDeviceUnits(SidebarWidth);
+            sidebar.Padding = new Padding(0, 0, LogicalToDeviceUnits(1), 0);
+            rail.Padding = new Padding(LogicalToDeviceUnits(15), LogicalToDeviceUnits(29),
+                LogicalToDeviceUnits(14), LogicalToDeviceUnits(10));
+            brand.Height = Math.Max(LogicalToDeviceUnits(31), brand.Font.Height);
+            brand.Margin = new Padding(LogicalToDeviceUnits(12), 0, 0, 0);
+            sidebarTitle.Height = Math.Max(LogicalToDeviceUnits(21), sidebarTitle.Font.Height);
+            sidebarTitle.Margin = new Padding(LogicalToDeviceUnits(12), 0, 0, LogicalToDeviceUnits(22));
+            advertisedName.Height = Math.Max(LogicalToDeviceUnits(48), advertisedName.Font.Height + LogicalToDeviceUnits(4));
+            advertisedName.Margin = new Padding(0, LogicalToDeviceUnits(12), 0, LogicalToDeviceUnits(8));
+            receiveSignal.Size = LogicalToDeviceUnits(new Size(110, 110));
+            int deviceRow = LogicalToDeviceUnits(TransferList.SingleLineRowHeight);
+            deviceCard.MinimumSize = new Size(0, deviceRow * MinimumNearbyDeviceRows + deviceCard.Padding.Vertical);
+        }
+        finally
+        {
+            rail.ResumeLayout(true);
+            ResumeLayout(true);
+        }
+        Size minimumFrame = SizeFromClientSize(LogicalToDeviceUnits(MinimumContentSize));
+        TransferViewport.FitWindow(this, Screen.FromHandle(Handle).WorkingArea, minimumFrame);
     }
 
     protected override void OnHandleDestroyed(EventArgs e)

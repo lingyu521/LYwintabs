@@ -10,7 +10,12 @@ public sealed partial class LanNode
 {
     private sealed record OutgoingFile(string Path, FileInfoDto Offer);
 
-    public async Task SendAsync(LanPeer peer, IReadOnlyList<string> paths, CancellationToken cancellationToken = default)
+    public Task SendAsync(LanPeer peer, IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+        SendBatchAsync(peer, paths, cancellationToken);
+
+    // A receiver may accept only part of an offer. Only a fully uploaded
+    // original offer is safe for the caller to remove from its send queue.
+    internal async Task<bool> SendBatchAsync(LanPeer peer, IReadOnlyList<string> paths, CancellationToken cancellationToken = default)
     {
         EnsureStarted();
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
@@ -54,7 +59,7 @@ public sealed partial class LanNode
             {
                 completed = true;
                 SetStatus(new("send", TransferPhase.Rejected, peer.Alias, "", 0, total, count, 0, "对方拒绝接收或确认已超时。", null));
-                return;
+                return false;
             }
             if (response.StatusCode == HttpStatusCode.Conflict) throw new IOException("对方正在传输其他文件，请稍后重试。");
             if (response.StatusCode == HttpStatusCode.Unauthorized) throw new IOException("对方启用了 PIN 验证，请关闭对方 PIN 后重试。");
@@ -62,7 +67,7 @@ public sealed partial class LanNode
             {
                 completed = true;
                 SetStatus(new("send", TransferPhase.Rejected, peer.Alias, "", 0, total, count, 0, "对方未选择接收文件。", null));
-                return;
+                return false;
             }
             response.EnsureSuccessStatusCode();
             var accepted = await ReadResponseJsonAsync<PrepareResponse>(response, prepareTimeout.Token);
@@ -103,11 +108,13 @@ public sealed partial class LanNode
                 }
                 if ((int)uploaded.StatusCode == 422) throw new IOException("文件校验不一致，接收方已丢弃未完成文件。");
                 uploaded.EnsureSuccessStatusCode();
+                ReportCompletedFile(true, peer.Alias, file.Path, file.Offer.Size);
                 completedFiles++;
             }
             completed = true;
             _lastError = null;
             SetStatus(new("send", TransferPhase.Completed, peer.Alias, currentName, sent, total, count, completedFiles, "发送完成。", null));
+            return completedFiles == files.Count;
         }
         catch (OperationCanceledException)
         {
@@ -136,6 +143,7 @@ public sealed partial class LanNode
             }
             RaiseChanged();
         }
+        return false;
     }
 
     private static Uri EndpointWithQuery(string address, int port, string pathAndQuery)

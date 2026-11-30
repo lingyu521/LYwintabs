@@ -1,0 +1,5 @@
+#pragma once
+
+#define LYWINTABS_VERSION "0.1.0-preview.52"
+#define LYWINTABS_FILE_VERSION 0,1,0,52
+#define LYWINTABS_FILE_VERSION_TEXT "0.1.0.52"

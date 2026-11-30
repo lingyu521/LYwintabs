@@ -14,6 +14,13 @@ public sealed record LanPeer(string Fingerprint, string Alias, string Address, i
 
 public enum TransferPhase { Idle, WaitingForAcceptance, AwaitingDecision, Transferring, Completed, Rejected, Cancelled, Failed, Paused }
 
+internal enum TransferStartupStep { UpdateAlias, PrepareTransferIdentity, StartListener }
+
+internal sealed record CompletedTransferFile(DateTimeOffset CompletedAt, bool Sent, string PeerAlias, string LocalPath, long Size)
+{
+    public override string ToString() => Path.GetFileName(LocalPath);
+}
+
 public sealed record TransferStatus(string Direction, TransferPhase Phase, string PeerAlias, string FileName,
     long BytesTransferred, long TotalBytes, int FileCount, int CompletedFiles, string? Message, string? SavedDirectory)
 {

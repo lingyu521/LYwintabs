@@ -1,3 +1,7 @@
 #include "../app/Resource.h"
 
 IDI_LYWINTABS ICON "../app/LYwintabs.ico"
+
+#define LYWINTABS_FILE_TYPE VFT_APP
+#define LYWINTABS_FILE_DESCRIPTION "LYwintabs Launcher"
+#include "VersionInfo.rcinc"

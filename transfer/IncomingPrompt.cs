@@ -5,6 +5,8 @@ namespace LYwintabs.Transfer;
 
 internal sealed class IncomingPrompt : Form
 {
+    private static readonly Size LogicalClientSize = new(438, 181);
+    private readonly TableLayoutPanel body;
     internal event Action<bool>? Answer;
     internal event Action? SaveAsRequested;
     internal event Action<bool>? PauseRequested;
@@ -27,17 +29,19 @@ internal sealed class IncomingPrompt : Form
         this.request = request;
         this.total = total;
         this.receiveDirectory = receiveDirectory;
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
         Text = "LYwintabs · 接收文件";
         Font = font;
         BackColor = colors.Surface;
         ForeColor = colors.Text;
-        ClientSize = new Size(438, 181);
-        AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = LogicalClientSize;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = MinimizeBox = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
-        var body = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6, Padding = new Padding(18, 12, 18, 10) };
+        body = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6 };
         body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -70,15 +74,16 @@ internal sealed class IncomingPrompt : Form
         var actions = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft,
-            WrapContents = false, Margin = Padding.Empty
+            WrapContents = true, Margin = Padding.Empty
         };
         actions.Controls.AddRange([accept, saveAs, reject, pause, stop]);
         body.Controls.Add(actions, 0, 5);
-        Controls.Add(body);
+        Controls.Add(new TransferViewport(body, new Size(392, 167)));
         CancelButton = reject;
         translateControls = Bind(this);
         fileDetail.Text = file?.Name ?? "";
         RefreshLanguage();
+        ResumeLayout(performLayout: true);
 
         TransferAction CreateAction(string label, string name, TransferGlyph glyph, Color ink) => new(label, glyph)
         {
@@ -92,9 +97,41 @@ internal sealed class IncomingPrompt : Form
     protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
-        var area = Screen.FromPoint(Cursor.Position).WorkingArea;
-        Location = new Point(Math.Max(area.Left, area.Right - Width - 16),
-            Math.Max(area.Top, area.Bottom - Height - 16));
+        FitPromptToScreen(Screen.FromPoint(Cursor.Position).WorkingArea);
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        if (IsHandleCreated) BeginInvoke(() =>
+        {
+            if (!IsDisposed && IsHandleCreated)
+                FitPromptToScreen(Screen.FromHandle(Handle).WorkingArea);
+        });
+    }
+
+    private void FitPromptToScreen(Rectangle workArea)
+    {
+        SuspendLayout();
+        body.SuspendLayout();
+        try
+        {
+            ClientSize = LogicalToDeviceUnits(LogicalClientSize);
+            body.Padding = new Padding(LogicalToDeviceUnits(18), LogicalToDeviceUnits(12),
+                LogicalToDeviceUnits(18), LogicalToDeviceUnits(10));
+            foreach (Label label in new[] { sender, summary, fileDetail, destination })
+            {
+                label.Height = Math.Max(LogicalToDeviceUnits(22), label.Font.Height + LogicalToDeviceUnits(2));
+                label.Margin = new Padding(0, 0, 0, LogicalToDeviceUnits(2));
+            }
+            progress.Height = LogicalToDeviceUnits(7);
+        }
+        finally
+        {
+            body.ResumeLayout(true);
+            ResumeLayout(true);
+        }
+        TransferViewport.FitWindow(this, workArea, Size.Empty, alignBottomRight: true);
     }
 
     protected override void WndProc(ref Message message)

@@ -56,6 +56,7 @@ public sealed partial class LanNode : IAsyncDisposable
     }
 
     public event EventHandler? Changed;
+    internal event Action<CompletedTransferFile>? FileCompleted;
     public bool IsListening { get; private set; }
     public int Port { get; private set; }
     public string Alias => Volatile.Read(ref _alias);
@@ -83,15 +84,19 @@ public sealed partial class LanNode : IAsyncDisposable
         Alias = Alias, Fingerprint = Fingerprint, Port = Port, Announce = announce, SupportsAppendedSha256 = true
     };
 
-    public async Task StartAsync(CancellationToken cancellationToken = default)
+    public Task StartAsync(CancellationToken cancellationToken = default) => StartAsync(cancellationToken, null);
+
+    internal async Task StartAsync(CancellationToken cancellationToken, Action<TransferStartupStep?>? reportStep)
     {
         await _startLock.WaitAsync(cancellationToken);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (IsListening) return;
+            reportStep?.Invoke(TransferStartupStep.PrepareTransferIdentity);
             _identity ??= TransferSafety.LoadIdentity(Path.GetFullPath(_options.DataDirectory));
             Fingerprint = TransferSafety.CertificateFingerprint(_identity);
+            reportStep?.Invoke(TransferStartupStep.StartListener);
             int attempts = _options.Port == 53317 ? 11 : 1;
             Exception? last = null;
             for (int attempt = 0; attempt < attempts; attempt++)
@@ -161,6 +166,7 @@ public sealed partial class LanNode : IAsyncDisposable
                 }
             }
             if (!IsListening) throw new IOException("无法启动局域网接收服务，请检查端口占用。", last);
+            reportStep?.Invoke(null);
             if (_options.EnableDiscovery) StartDiscovery();
             _maintenance = MaintenanceAsync();
             _rateMaintenance = RefreshRateAsync();
@@ -344,6 +350,16 @@ public sealed partial class LanNode : IAsyncDisposable
     {
         foreach (var handler in Changed?.GetInvocationList() ?? [])
         { try { ((EventHandler)handler)(this, EventArgs.Empty); } catch { /* UI subscribers cannot break network processing. */ } }
+    }
+
+    private void ReportCompletedFile(bool sent, string peerAlias, string localPath, long size)
+    {
+        var record = new CompletedTransferFile(DateTimeOffset.UtcNow, sent, peerAlias, localPath, size);
+        foreach (var handler in FileCompleted?.GetInvocationList() ?? [])
+        {
+            try { ((Action<CompletedTransferFile>)handler)(record); }
+            catch { /* A history subscriber cannot change the result of a completed transfer. */ }
+        }
     }
 
     private async Task MaintenanceAsync()

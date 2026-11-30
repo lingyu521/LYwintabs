@@ -1,5 +1,6 @@
 #include "BookmarkManager.h"
 #include "ExplorerLanguage.h"
+#include "ExplorerMenu.h"
 
 #include "Favorites.h"
 #include "Resource.h"
@@ -788,8 +789,12 @@ private:
         if (folder) AppendMenuW(menu.get(), MF_STRING, Expand, ExplorerText(L"展开文件夹"));
         AppendMenuW(menu.get(), MF_STRING, EditItem, ExplorerText(L"编辑…"));
         const DWORD position = GetMessagePos();
-        const UINT action = TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            GET_X_LPARAM(position), GET_Y_LPARAM(position), 0, dialog, nullptr);
+        UINT action;
+        {
+            const ExplorerMenu::Dispatch trace("bookmark_manager_context_begin", "bookmark_manager_context_returned");
+            action = TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                GET_X_LPARAM(position), GET_Y_LPARAM(position), 0, dialog, nullptr);
+        }
         if (action == Expand) Activate(dialog);
         else if (action == EditItem) Edit(dialog);
     }

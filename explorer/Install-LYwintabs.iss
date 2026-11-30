@@ -1,5 +1,5 @@
 ﻿#define ProductName "LYwintabs"
-#define PackageVersion "0.1.0-preview.35"
+#define PackageVersion "0.1.0-preview.52"
 #define PluginName "LYwintabs.Explorer.dll"
 #define LauncherName "LYwintabs.Launcher.exe"
 #define TransferPath "Transfer\LYwintabs.Transfer.exe"
@@ -36,22 +36,27 @@
 #define CommandKey "Software\Classes\Directory\Background\shell\LYwintabs.FavoritesBar"
 #define StartupKey "Software\Microsoft\Windows\CurrentVersion\Run"
 #define StartupName "LYwintabs"
+#define StartupConfigured "StartupConfigured"
 #define ShortcutName "LYwintabs 文件资源管理器"
 
 [Setup]
 AppId={code:InstallAppId}
 AppName={#ProductName}
 AppVersion={#PackageVersion}
+VersionInfoVersion=0.1.0.52
+VersionInfoProductTextVersion={#PackageVersion}
 LicenseFile=..\EULA.txt
-DefaultDirName={localappdata}\Programs\LYwintabs
+DefaultDirName={autopf64}\LYwintabs
 UninstallDisplayName=LYwintabs Explorer Extension
 UninstallDisplayIcon={#PayloadPath}\{#LauncherName}
 SetupIconFile=..\app\LYwintabs.ico
 OutputBaseFilename=LYwintabs-Win10-x64-{#PackageVersion}-Setup
 ArchitecturesAllowed=x64compatible and not arm64
 ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0.19045
+MinVersion=10.0.17763
 PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+UsePreviousPrivileges=no
 UsePreviousAppDir=no
 UsePreviousLanguage=no
 DisableDirPage=no
@@ -63,6 +68,14 @@ RestartApplications=no
 WizardStyle=modern
 
 [Messages]
+PrivilegesRequiredOverrideTitle=选择安装范围
+PrivilegesRequiredOverrideInstruction=谁可以使用 LYwintabs？
+PrivilegesRequiredOverrideText1=%1 可以为所有用户安装（需要管理员权限），也可以仅为当前用户安装。
+PrivilegesRequiredOverrideText2=%1 可以仅为当前用户安装，也可以为所有用户安装（需要管理员权限）。
+PrivilegesRequiredOverrideAllUsers=为所有用户安装(&A)
+PrivilegesRequiredOverrideAllUsersRecommended=为所有用户安装（推荐）(&A)
+PrivilegesRequiredOverrideCurrentUser=仅为我安装(&M)
+PrivilegesRequiredOverrideCurrentUserRecommended=仅为我安装（推荐）(&M)
 WizardLicense=最终用户许可协议（EULA）
 LicenseLabel3=请阅读以下许可协议。选择「我同意此协议」后可继续安装。
 LicenseAccepted=我同意此协议(&A)
@@ -70,8 +83,12 @@ LicenseNotAccepted=我不同意此协议(&D)
 
 [Files]
 Source: "{#PluginDll}"; DestDir: "{#PayloadPath}"; DestName: "{#PluginName}"; Flags: ignoreversion uninsrestartdelete; Check: NeedsInstalledFileCopy('{#PluginName}', '{#PluginHash}')
-Source: "{#LauncherExe}"; DestDir: "{#PayloadPath}"; DestName: "{#LauncherName}"; Flags: ignoreversion; Check: NeedsInstalledFileCopy('{#LauncherName}', '{#LauncherHash}')
-Source: "{#TransferDir}\*"; DestDir: "{#PayloadPath}\Transfer"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs
+Source: "{#LauncherExe}"; DestDir: "{#PayloadPath}"; DestName: "{#LauncherName}"; Flags: ignoreversion uninsrestartdelete; Check: NeedsInstalledFileCopy('{#LauncherName}', '{#LauncherHash}')
+Source: "{#TransferDir}\*"; DestDir: "{#PayloadPath}\Transfer"; Excludes: "*.pdb,diagnostics-endpoint.json"; Flags: ignoreversion recursesubdirs; Check: not IsAdminInstallMode
+Source: "{#TransferDir}\*"; DestDir: "{#PayloadPath}\Transfer"; Excludes: "*.pdb,diagnostics-endpoint.json"; Flags: ignoreversion recursesubdirs restartreplace uninsrestartdelete; Check: IsAdminInstallMode
+#ifdef DiagnosticsConfig
+Source: "{#DiagnosticsConfig}"; DestDir: "{#PayloadPath}\Transfer"; DestName: "diagnostics-endpoint.json"; Flags: ignoreversion
+#endif
 Source: "..\EULA.txt"; DestDir: "{#PayloadPath}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{#PayloadPath}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{#PayloadPath}"; Flags: ignoreversion
@@ -81,26 +98,44 @@ Source: "assets\Fluent-UI-System-Icons-MIT.txt"; DestDir: "{#PayloadPath}\Licens
 Source: "assets\Inno-Setup-License.txt"; DestDir: "{#PayloadPath}\Licenses"
 
 [Registry]
-Root: HKCU; Subkey: "{#LiteralClassKey}"; ValueType: string; ValueData: "LYwintabs Explorer Favorites Bar"
-Root: HKCU; Subkey: "{#LiteralClassKey}\InprocServer32"; ValueType: string; ValueData: "{#PayloadPath}\{#PluginName}"
-Root: HKCU; Subkey: "{#LiteralClassKey}\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"
-Root: HKCU; Subkey: "{#CommandKey}"; ValueType: string; ValueData: "LYwintabs 收藏栏"
-Root: HKCU; Subkey: "{#CommandKey}"; ValueType: string; ValueName: "ExplorerCommandHandler"; ValueData: "{#LiteralClassId}"
+Root: HKA; Subkey: "{#LiteralClassKey}"; ValueType: string; ValueData: "LYwintabs Explorer Favorites Bar"
+Root: HKA; Subkey: "{#LiteralClassKey}\InprocServer32"; ValueType: string; ValueData: "{#PayloadPath}\{#PluginName}"
+Root: HKA; Subkey: "{#LiteralClassKey}\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"
+Root: HKA; Subkey: "{#CommandKey}"; ValueType: string; ValueData: "LYwintabs 收藏栏"
+Root: HKA; Subkey: "{#CommandKey}"; ValueType: string; ValueName: "ExplorerCommandHandler"; ValueData: "{#LiteralClassId}"
 
 [Run]
-Filename: "{#PayloadPath}\{#LauncherName}"; Parameters: "--stop"; Flags: waituntilterminated runhidden runasoriginaluser
-Filename: "{#PayloadPath}\{#LauncherName}"; Parameters: "--open"; Flags: nowait skipifsilent runasoriginaluser
-Filename: "{#PayloadPath}\{#LauncherName}"; Flags: nowait skipifnotsilent runasoriginaluser
+Filename: "{#PayloadPath}\{#LauncherName}"; Parameters: "--stop"; Flags: waituntilterminated runhidden runasoriginaluser; Check: not IsAdminInstallMode
+Filename: "{#PayloadPath}\{#LauncherName}"; Parameters: "{code:LaunchParameters|start}"; Flags: nowait runasoriginaluser
 
 [Icons]
-Name: "{userprograms}\{#ShortcutName}"; Filename: "{#PayloadPath}\{#LauncherName}"; Parameters: "--open"; Comment: "打开已启用 LYwintabs 的资源管理器"; Flags: uninsneveruninstall
+Name: "{autoprograms}\{#ShortcutName}"; Filename: "{#PayloadPath}\{#LauncherName}"; Parameters: "{code:LaunchParameters|open}"; Comment: "打开已启用 LYwintabs 的资源管理器"; Flags: uninsneveruninstall
+Name: "{autodesktop}\{#ShortcutName}"; Filename: "{#PayloadPath}\{#LauncherName}"; Parameters: "{code:LaunchParameters|open}"; Comment: "打开已启用 LYwintabs 的资源管理器"; Flags: uninsneveruninstall
 
 [Code]
 var
   StartupBeforeUpgrade: String;
-  FreshInstall: Boolean;
+  PreserveStartupOptOut: Boolean;
   PreviousPayload: String;
   AttachBlocked: Boolean;
+
+function DirectoryAttributes(const Path: String): LongWord;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function LaunchParameters(Param: String): String;
+begin
+  if IsAdminInstallMode then
+    Result := '--machine-' + Param
+  else if Param = 'open' then
+    Result := '--open'
+  else
+    Result := '';
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := IsAdminInstallMode and (PageID = wpSelectDir);
+end;
 
 function InstallAppId(Param: String): String;
 var
@@ -134,6 +169,8 @@ end;
 function StartupCommand(const Directory: String): String;
 begin
   Result := '"' + AddBackslash(Directory) + '{#LauncherName}"';
+  if IsAdminInstallMode then
+    Result := Result + ' --machine-start';
 end;
 
 function StartupPointsToKnownClass(const Command, ClassId: String): Boolean;
@@ -142,7 +179,7 @@ var
   Directory: String;
 begin
   Result := False;
-  if not RegQueryStringValue(HKCU, 'Software\Classes\CLSID\' + ClassId + '\InprocServer32', '', Dll) then
+  if not RegQueryStringValue(HKA, 'Software\Classes\CLSID\' + ClassId + '\InprocServer32', '', Dll) then
     Exit;
   Directory := ExtractFileDir(Dll);
   Result := (CompareText(ExtractFileName(Dll), '{#PluginName}') = 0)
@@ -157,9 +194,8 @@ var
   Dll: String;
 begin
   Result := True;
-  FreshInstall := not RegKeyExists(HKCU, '{#CommandKey}');
-  if not FreshInstall then begin
-    Result := RegQueryStringValue(HKCU, '{#CommandKey}', 'ExplorerCommandHandler', Handler)
+  if RegKeyExists(HKA, '{#CommandKey}') then begin
+    Result := RegQueryStringValue(HKA, '{#CommandKey}', 'ExplorerCommandHandler', Handler)
       and ((CompareText(Handler, '{#ClassId}') = 0)
         or (CompareText(Handler, '{#PreviousForegroundClassId}') = 0)
         or (CompareText(Handler, '{#PreviousTransferPopupClassId}') = 0)
@@ -188,13 +224,17 @@ begin
     MsgBox('The Explorer command belongs to a different extension.', mbError, MB_OK);
     Exit;
   end;
+  // The shared Run value serves every user. Its opt-out is stored per user by the launcher settings.
+  // A missing private Run value only represents an opt-out once registration has succeeded.
+  PreserveStartupOptOut := not IsAdminInstallMode and (Handler <> '') and RegValueExists(HKA,
+    'Software\Classes\CLSID\' + Handler, '{#StartupConfigured}');
   if (Handler <> '')
-    and RegQueryStringValue(HKCU, 'Software\Classes\CLSID\' + Handler + '\InprocServer32', '', Dll)
+    and RegQueryStringValue(HKA, 'Software\Classes\CLSID\' + Handler + '\InprocServer32', '', Dll)
     and (CompareText(ExtractFileName(Dll), '{#PluginName}') = 0)
     and (CompareText(ExpandFileName(Dll), Dll) = 0)
     and FileExists(Dll) then
     PreviousPayload := ExtractFileDir(Dll);
-  if RegQueryStringValue(HKCU, '{#StartupKey}', '{#StartupName}', Command)
+  if RegQueryStringValue(HKA, '{#StartupKey}', '{#StartupName}', Command)
     and (StartupPointsToKnownClass(Command, '{#ClassId}')
       or StartupPointsToKnownClass(Command, '{#PreviousForegroundClassId}')
       or StartupPointsToKnownClass(Command, '{#PreviousTransferPopupClassId}')
@@ -251,6 +291,27 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
+  if IsAdminInstallMode then begin
+    // Machine registration must never point at a user-writable installation.
+    if CompareText(RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{app}'))),
+      ExpandConstant('{commonpf64}\LYwintabs')) <> 0 then begin
+      Result := '为所有用户安装时，请使用 Program Files 下的默认 LYwintabs 目录。';
+      Exit;
+    end;
+    if DirectoryAttributes(ExpandConstant('{app}')) <> $FFFFFFFF then begin
+      if (DirectoryAttributes(ExpandConstant('{app}')) and $410) <> $10 then
+        Result := '无法使用重解析点或文件作为全用户安装目录。'
+      else if (PreviousPayload = '') or (CompareText(ExtractFileDir(PreviousPayload), ExpandConstant('{app}')) <> 0) then
+        Result := '全用户安装目录已存在，但没有可识别的旧版安装。请移走现有目录后重试。';
+    end;
+    if (DirectoryAttributes(ExpandConstant('{#PayloadPath}')) <> $FFFFFFFF)
+      and ((DirectoryAttributes(ExpandConstant('{#PayloadPath}')) and $410) <> $10) then
+      Result := '无法使用重解析点或文件作为全用户安装目录。';
+    if (DirectoryAttributes(ExpandConstant('{#PayloadPath}\Transfer')) <> $FFFFFFFF)
+      and ((DirectoryAttributes(ExpandConstant('{#PayloadPath}\Transfer')) and $410) <> $10) then
+      Result := '无法使用重解析点或文件作为全用户互传目录。';
+    Exit;
+  end;
   if ((PreviousPayload <> '') and (CompareText(PreviousPayload, ExpandConstant('{#PayloadPath}')) <> 0)
     and not CloseTransferAt(AddBackslash(PreviousPayload) + '{#TransferPath}', ''))
     or not CloseTransferPanel() then
@@ -260,28 +321,35 @@ end;
 procedure CurStepChanged(Step: TSetupStep);
 var
   Command: String;
+  HasStartupValue: Boolean;
 begin
   if Step <> ssPostInstall then
     Exit;
-  RegDeleteValue(HKCU, '{#ClassKey}', 'UninstallPending');
-  if RegValueExists(HKCU, '{#StartupKey}', '{#StartupName}') then begin
+  RegDeleteValue(HKA, '{#ClassKey}', 'UninstallPending');
+  HasStartupValue := RegValueExists(HKA, '{#StartupKey}', '{#StartupName}');
+  if HasStartupValue then begin
     if (StartupBeforeUpgrade = '')
-      or not RegQueryStringValue(HKCU, '{#StartupKey}', '{#StartupName}', Command)
+      or not RegQueryStringValue(HKA, '{#StartupKey}', '{#StartupName}', Command)
       or (CompareText(Command, StartupBeforeUpgrade) <> 0) then
       Exit;
-  end else if not FreshInstall then
-    Exit;
+  end;
 
-  if RegWriteStringValue(HKCU, '{#StartupKey}', '{#StartupName}', StartupCommand(ExpandConstant('{#PayloadPath}'))) then
+  if not HasStartupValue and PreserveStartupOptOut then
+    Log('Preserved the LYwintabs sign-in opt-out.')
+  else if RegWriteStringValue(HKA, '{#StartupKey}', '{#StartupName}', StartupCommand(ExpandConstant('{#PayloadPath}'))) then
     Log('Registered LYwintabs to launch at sign-in.')
-  else
+  else begin
     Log('Unable to register LYwintabs to launch at sign-in.');
+    Exit;
+  end;
+  if not IsAdminInstallMode and not RegWriteDWordValue(HKA, '{#ClassKey}', '{#StartupConfigured}', 1) then
+    Log('Unable to record the LYwintabs sign-in registration state.');
 end;
 
 procedure DeinitializeUninstall();
 begin
   if AttachBlocked then
-    RegDeleteValue(HKCU, '{#ClassKey}', 'UninstallPending');
+    RegDeleteValue(HKA, '{#ClassKey}', 'UninstallPending');
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
@@ -295,12 +363,12 @@ var
 begin
   if Step <> usUninstall then
     Exit;
-  OwnsClass := RegQueryStringValue(HKCU, '{#ClassKey}\InprocServer32', '', Dll)
+  OwnsClass := RegQueryStringValue(HKA, '{#ClassKey}\InprocServer32', '', Dll)
     and (CompareText(Dll, ExpandConstant('{#PayloadPath}\{#PluginName}')) = 0);
-  OwnsMenu := OwnsClass and RegQueryStringValue(HKCU, '{#CommandKey}', 'ExplorerCommandHandler', Handler)
+  OwnsMenu := OwnsClass and RegQueryStringValue(HKA, '{#CommandKey}', 'ExplorerCommandHandler', Handler)
     and (CompareText(Handler, '{#ClassId}') = 0);
   if OwnsClass then begin
-    AttachBlocked := RegWriteDWordValue(HKCU, '{#ClassKey}', 'UninstallPending', 1);
+    AttachBlocked := RegWriteDWordValue(HKA, '{#ClassKey}', 'UninstallPending', 1);
     if not AttachBlocked then begin
       Log('Unable to pause LYwintabs attachments.');
       if not UninstallSilent then
@@ -308,12 +376,15 @@ begin
       Abort;
     end;
   end;
-  if not CloseTransferPanel() then begin
+  if not IsAdminInstallMode and not CloseTransferPanel() then begin
     if not UninstallSilent then
       MsgBox('请完成或取消局域网传输，关闭互传面板后再卸载。', mbError, MB_OK);
     Abort;
   end;
-  if OwnsClass then begin
+  if OwnsClass and IsAdminInstallMode then
+    // Live watchers in each interactive session see the machine pending flag.
+    Sleep(1300);
+  if OwnsClass and not IsAdminInstallMode then begin
     ExitCode := 0;
     if not Exec(ExpandConstant('{#PayloadPath}\{#LauncherName}'), '--detach', '', SW_HIDE,
       ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
@@ -324,15 +395,16 @@ begin
     end;
     Log('LYwintabs detached from open Explorer windows and released its Windows color changes.');
   end;
-  if RegQueryStringValue(HKCU, '{#StartupKey}', '{#StartupName}', Command)
+  if RegQueryStringValue(HKA, '{#StartupKey}', '{#StartupName}', Command)
     and (CompareText(Command, StartupCommand(ExpandConstant('{#PayloadPath}'))) = 0) then begin
-    if not RegDeleteValue(HKCU, '{#StartupKey}', '{#StartupName}') then
+    if not RegDeleteValue(HKA, '{#StartupKey}', '{#StartupName}') then
       Log('Unable to remove this installation''s launch-at-sign-in command.');
   end;
   if OwnsMenu then begin
-    RegDeleteKeyIncludingSubkeys(HKCU, '{#CommandKey}');
-    DeleteFile(ExpandConstant('{userprograms}\{#ShortcutName}.lnk'));
+    RegDeleteKeyIncludingSubkeys(HKA, '{#CommandKey}');
+    DeleteFile(ExpandConstant('{autoprograms}\{#ShortcutName}.lnk'));
+    DeleteFile(ExpandConstant('{autodesktop}\{#ShortcutName}.lnk'));
   end;
   if OwnsClass then
-    RegDeleteKeyIncludingSubkeys(HKCU, '{#ClassKey}');
+    RegDeleteKeyIncludingSubkeys(HKA, '{#ClassKey}');
 end;

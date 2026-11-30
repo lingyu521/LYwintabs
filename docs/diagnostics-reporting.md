@@ -1,0 +1,44 @@
+# LYwintabs 诊断日志和上报接入
+
+## 本地反馈
+
+资源管理器插件、启动器和局域网互传分别在 `%LOCALAPPDATA%\LYwintabs\Diagnostics` 保留运行日志。每个组件保留当前记录与一份轮转记录，约 256 KiB 一份。插件写入挂接结果，启动器写入监听生命周期和启动错误，互传记录服务启动、停止及捕获到的操作失败。记录包括 UTC 时间、组件版本、进程 ID、事件代号及错误码。
+
+设置中的「导出诊断日志」可保存 ZIP，其中的 `LYwintabs-diagnostics.json` 包含版本、系统构建号、架构、近期结构化运行记录，以及 Windows Application 中近七天相关的 1000、1001 和 1002 事件摘要。Windows 事件部分记录扫描是否完成。ZIP 与上报均排除用户文件、目录、设备昵称、网络地址和内存转储。带有 Explorer 系统模块的崩溃或卡死摘要供本地排查。
+
+## 客户端配置
+
+GitHub 预览包提供本地导出。
+
+打包时可用 Inno Setup 参数 `/DDiagnosticsConfig=<配置文件的完整路径>` 将配置写入安装目录的 `Transfer\diagnostics-endpoint.json`。部署方确定正式地址、保留期和同意版本。省略该参数可构建离线包。
+
+```json
+{
+  "endpoint": "https://diagnostics.example.com/api/v1/diagnostics/events",
+  "environment": "preview",
+  "consentVersion": "prototype-v1",
+  "retentionDays": 30
+}
+```
+
+安装包未配置地址时可使用本地导出。客户端验证 HTTPS 和指定路由，提交时禁用自动重定向。每次点击上报都会确认接收主机和保留期，只提交预览中的单条事件。
+
+从 preview.39 起，用户确认后，诊断窗口先用 Windows DPAPI 当前用户范围加密保存请求正文、编号和删除凭证，再发起上报。收到匹配的回执后标记成功。重新打开窗口可以复制回执，或者再次确认并重试原请求。超过服务端七天接收期限的待确认报告仍可复制凭证，直到本地记录到期。回执保存在 `%LOCALAPPDATA%\LYwintabs\Diagnostics\Receipts`，按接收配置的保留期清理，随用户配置文件保存。
+
+## 对齐现有原型
+
+- 原型当前路径为 `POST /api/v1/diagnostics/events`，请求为 camelCase JSON，协议版本 1，产品标识为 `lywintabs`。`X-Report-Deletion-Key` 使用每次报告生成的 256 位随机凭证，以 64 个十六进制字符传递。客户端校验 2xx 回执中的 `eventId`。
+- 从 preview.41 起，`transfer_listen_failed` 允许两个独立的可选字段。故障步骤 `failureStep` 可为 `update_alias`、`prepare_transfer_identity` 或 `start_listener`。确认来源的 `systemErrorCode` 使用 `win32:5`、`winsock:10048` 或 `hresult:0x80070005` 形式。字段缺失时省略，预览和确认框均展示可用值。升级前保存的报告沿用原始正文、编号和删除凭证。
+- 删除沿用 `POST /api/v1/diagnostics/delete`，请求体为 `{ "eventId": "<UUID>", "deletionKey": "<64 个十六进制字符>" }`。正式用户入口为 `/diagnostics/#delete`，代理和应用日志应排除删除凭证。
+- 原型产品注册表需增加 `lywintabs`、实际安装目录构建标识及下表场景，允许发布维护者登记新版本和对应构建标识。Windows 版本目前为固定枚举，应补入实际测试及支持范围，至少包括 Windows 10 20H2、22H2 和 Windows 11 25H2。客户端 ZIP 保留 Windows 完整构建号。
+- Explorer 崩溃需要 Windows 事件明确指向 `LYwintabs.Explorer.dll`，且同一进程生命周期内有当前版本的挂接记录，才会进入在线候选。传输进程的崩溃同样核对运行记录。系统日志提供的异常码和故障偏移可用于后续细分归组，建议下一版协议增加受限的 `nativeExceptionCode` 和 `faultOffset`，后者仅用于同构建内定位。先以产品、环境、事件代号和异常类型归组。当前 `stackFrames` 为空数组，Windows 事件摘要未提供调用栈。
+
+| errorCode | module | severity | exceptionType | summary |
+|---|---|---|---|---|
+| explorer_attach_failed | explorer | error | PluginError | Explorer extension attachment failed |
+| explorer_extension_crash | explorer | fatal | WindowsApplicationError | File Explorer reported a fault in the LYwintabs extension |
+| launcher_failed | launcher | error | LauncherError | LYwintabs launcher failed |
+| transfer_listen_failed | transfer | error | TransferError | LAN transfer listener failed to start |
+| transfer_operation_failed | transfer | error | TransferError | LAN transfer operation failed |
+| transfer_service_failed | transfer | error | TransferError | LAN transfer service failed |
+| transfer_process_crash | transfer | fatal | WindowsApplicationError | Windows reported a crash in the LAN transfer process |

@@ -1,6 +1,9 @@
 #include "ExplorerExtension.h"
+#include "InstallScope.h"
+#include "RuntimeLog.h"
 #include "WindowsTheme.h"
 #include <sddl.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <bit>
@@ -20,7 +23,8 @@ using Hook = std::unique_ptr<std::remove_pointer_t<HHOOK>, decltype(&UnhookWindo
 
 struct OwnedMutex {
     HANDLE value;
-    ~OwnedMutex() { ReleaseMutex(value); }
+    ~OwnedMutex() { if (value) ReleaseMutex(value); }
+    void Release() { if (value) ReleaseMutex(std::exchange(value, nullptr)); }
 };
 
 bool IsExplorerFrameWindow(HWND window)
@@ -72,15 +76,7 @@ std::wstring NativeImagePath(const std::wstring& path)
 
 std::wstring PluginPath()
 {
-    std::wstring path(32768, L'\0');
-    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (!length || length >= path.size()) return {};
-    path.resize(length);
-    const auto separator = path.find_last_of(L'\\');
-    if (separator == std::wstring::npos) return {};
-    path.resize(separator + 1);
-    path += L"LYwintabs.Explorer.dll";
-    return path;
+    return CodeBeside(ModuleImagePath(nullptr), L"LYwintabs.Explorer.dll");
 }
 
 std::wstring CurrentUserSid()
@@ -139,11 +135,14 @@ struct Retry {
 };
 
 int AttachExplorerWindows(HANDLE stop, HMODULE library, HOOKPROC callback, UINT message,
-    const std::wstring& explorerPath)
+    const std::wstring& explorerPath, const std::wstring* sharedPlugin)
 {
     std::vector<PendingAttachment> pending;
     std::vector<Retry> retries;
     while (true) {
+        if (sharedPlugin && (ExplorerInstallPending(HKEY_LOCAL_MACHINE) ||
+                !SameInstallPath(*sharedPlugin, RegisteredExplorerPlugin(HKEY_LOCAL_MACHINE))))
+            return ERROR_INSTALL_NOTUSED;
         const auto now = GetTickCount64();
         std::erase_if(pending, [now](const PendingAttachment& item) {
             return now >= item.until || !IsSameWindow(item.target) || !NeedsAttachment(item.target.window);
@@ -193,6 +192,18 @@ int StartProcess(const std::wstring& path, const wchar_t* argument = nullptr)
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     return ERROR_SUCCESS;
+}
+
+int OpenExplorerWindow(const std::wstring& explorerPath)
+{
+    PWSTR folder = nullptr;
+    const HRESULT result = SHGetKnownFolderPath(FOLDERID_Profile, KF_FLAG_DONT_VERIFY, nullptr, &folder);
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> profile(folder, CoTaskMemFree);
+    auto directory = SUCCEEDED(result) && profile && *profile.get() ? std::wstring(profile.get()) :
+        explorerPath.substr(0, explorerPath.find_last_of(L"\\/"));
+    if (directory.ends_with(L'\\')) directory += L'.';
+    const auto argument = L"\"" + directory + L"\"";
+    return StartProcess(explorerPath, argument.c_str());
 }
 
 void StartBackgroundTransfer(const std::wstring& pluginPath)
@@ -264,6 +275,7 @@ int DetachExplorerWindows(const std::wstring& path)
 int RunLauncher(std::wstring_view option)
 {
     if (option == L"--settings") {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         const auto path = PluginPath();
         if (path.empty()) return ERROR_PATH_NOT_FOUND;
         const Module library(LoadLibraryExW(path.c_str(), nullptr,
@@ -273,7 +285,11 @@ int RunLauncher(std::wstring_view option)
         const auto show = std::bit_cast<SettingsDialog>(GetProcAddress(library.get(), "ShowLYwintabsSettings"));
         return show ? show(library.get()) : ERROR_PROC_NOT_FOUND;
     }
-    if (!option.empty() && option != L"--open" && option != L"--stop" && option != L"--detach") return ERROR_INVALID_PARAMETER;
+    const bool sharedStartup = option == L"--machine-start";
+    const bool sharedOpen = option == L"--machine-open";
+    const bool open = sharedOpen || option == L"--open";
+    if (!option.empty() && !open && !sharedStartup && option != L"--stop" && option != L"--detach")
+        return ERROR_INVALID_PARAMETER;
     const std::wstring sid = CurrentUserSid();
     if (sid.empty()) return ERROR_ACCESS_DENIED;
     const std::wstring namespaceName = L"Local\\LYwintabs.Launcher." + sid;
@@ -283,6 +299,21 @@ int RunLauncher(std::wstring_view option)
 
     const auto explorerPath = ExplorerPath();
     if (explorerPath.empty()) return ERROR_PATH_NOT_FOUND;
+    const auto pluginPath = PluginPath();
+    if (pluginPath.empty()) return ERROR_PATH_NOT_FOUND;
+    const auto registeredShared = RegisteredExplorerPlugin(HKEY_LOCAL_MACHINE);
+    const bool shared = SameInstallPath(pluginPath, registeredShared);
+    if (sharedOpen || sharedStartup || (shared && option != L"--detach")) {
+        HANDLE rawToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) return GetLastError();
+        const Handle token(rawToken, CloseHandle);
+        TOKEN_ELEVATION elevation{};
+        DWORD bytes = 0;
+        if (!GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof(elevation), &bytes)) return GetLastError();
+        if (elevation.TokenIsElevated) return ERROR_SUCCESS;
+        if (!shared || ExplorerInstallPending(HKEY_LOCAL_MACHINE) || HasPrivateExplorerInstall() ||
+                (sharedStartup && !SharedStartupEnabled())) return open ? OpenExplorerWindow(explorerPath) : ERROR_SUCCESS;
+    }
     if (option == L"--detach") {
         const Handle running(OpenEventW(SYNCHRONIZE, FALSE, stopName.c_str()), CloseHandle);
         const int stopped = StopLauncher(activeName, stopName);
@@ -300,20 +331,18 @@ int RunLauncher(std::wstring_view option)
         return result;
     }
     SetLastError(ERROR_SUCCESS);
-    const Handle active(CreateMutexW(nullptr, TRUE, activeName.c_str()), CloseHandle);
+    Handle active(CreateMutexW(nullptr, TRUE, activeName.c_str()), CloseHandle);
     const DWORD mutexError = GetLastError();
     if (!active) return mutexError;
     if (mutexError == ERROR_ALREADY_EXISTS) {
-        if (option != L"--open") return ERROR_SUCCESS;
-        StartBackgroundTransfer(PluginPath());
-        return StartProcess(explorerPath);
+        if (!open) return ERROR_SUCCESS;
+        StartBackgroundTransfer(pluginPath);
+        return OpenExplorerWindow(explorerPath);
     }
-    const OwnedMutex activeUntilStopped{active.get()};
+    OwnedMutex activeUntilStopped{active.get()};
 
     const auto nativeExplorerPath = NativeImagePath(explorerPath);
     if (nativeExplorerPath.empty()) return ERROR_PATH_NOT_FOUND;
-    const auto pluginPath = PluginPath();
-    if (pluginPath.empty()) return ERROR_PATH_NOT_FOUND;
     const Module library(LoadLibraryExW(pluginPath.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32), FreeLibrary);
     if (!library) return GetLastError();
@@ -323,13 +352,34 @@ int RunLauncher(std::wstring_view option)
     const UINT message = RegisterWindowMessageW(AttachMessageName);
     if (!message) return GetLastError();
 
-    const Handle stop(CreateEventW(nullptr, TRUE, FALSE, stopName.c_str()), CloseHandle);
+    Handle stop(CreateEventW(nullptr, TRUE, FALSE, stopName.c_str()), CloseHandle);
     if (!stop) return GetLastError();
     StartBackgroundTransfer(pluginPath);
-    if (option == L"--open") {
-        if (const int result = StartProcess(explorerPath); result != ERROR_SUCCESS) return result;
+    if (open) {
+        if (const int result = OpenExplorerWindow(explorerPath); result != ERROR_SUCCESS) return result;
     }
-    return AttachExplorerWindows(stop.get(), library.get(), callback, message, nativeExplorerPath);
+    RecordDiagnostic(DiagnosticSource::Launcher, "watcher_start");
+    const int result = AttachExplorerWindows(stop.get(), library.get(), callback, message, nativeExplorerPath,
+        shared ? &pluginPath : nullptr);
+    if (result == ERROR_INSTALL_NOTUSED) {
+        while (DetachExplorerWindows(explorerPath) != ERROR_SUCCESS) {
+            if (WaitForSingleObject(stop.get(), 500) != WAIT_TIMEOUT) return ERROR_SUCCESS;
+        }
+        const auto replacement = RegisteredExplorerPlugin(HKEY_LOCAL_MACHINE);
+        if (replacement.empty() || ExplorerInstallPending(HKEY_LOCAL_MACHINE)) {
+            SetWindowsDarkMode(false);
+        } else if (!SameInstallPath(pluginPath, replacement) && SharedStartupEnabled() && !HasPrivateExplorerInstall()) {
+            const auto launcher = CodeBeside(replacement, L"LYwintabs.Launcher.exe");
+            activeUntilStopped.Release();
+            active.reset();
+            stop.reset();
+            StartProcess(launcher, L"--machine-start");
+        }
+        RecordDiagnostic(DiagnosticSource::Launcher, "watcher_stop");
+        return ERROR_SUCCESS;
+    }
+    if (result == ERROR_SUCCESS) RecordDiagnostic(DiagnosticSource::Launcher, "watcher_stop");
+    return result;
 }
 
 } // namespace
@@ -337,8 +387,12 @@ int RunLauncher(std::wstring_view option)
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
 {
     try {
-        return RunLauncher(commandLine);
+        const int result = RunLauncher(commandLine);
+        if (result && result != ERROR_INVALID_PARAMETER && result != ERROR_BUSY)
+            RecordDiagnostic(DiagnosticSource::Launcher, "launcher_failed", static_cast<DWORD>(result));
+        return result;
     } catch (...) {
+        RecordDiagnostic(DiagnosticSource::Launcher, "launcher_exception", ERROR_OUTOFMEMORY);
         return ERROR_OUTOFMEMORY;
     }
 }

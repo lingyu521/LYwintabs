@@ -4,20 +4,26 @@ LYwintabs 集成在 Windows 自带的文件资源管理器中。通过任务栏�
 
 | 系统 | 标签页与收藏栏 |
 | --- | --- |
-| Windows 10 22H2 x64 | 在原生标题栏下依次显示 LYwintabs 标签栏和横向收藏栏，其后是系统功能区、地址栏和文件区。 |
+| Windows 10 1809 及以上 x64 | 在原生标题栏下依次显示 LYwintabs 标签栏和横向收藏栏，其后是系统功能区、地址栏和文件区。各构建的验收范围见下文。 |
 | Windows 11 x64 | 使用资源管理器的系统原生标签页，在窗口中增加横向收藏栏。 |
 
 ## 下载和使用
 
-[下载 0.1.0-preview.28 双语版（Windows x64）](https://github.com/lingyu521/LYwintabs/releases/download/v0.1.0-preview.28/LYwintabs-Win10-x64-0.1.0-preview.28-Setup.exe) · [查看发布说明](https://github.com/lingyu521/LYwintabs/releases/tag/v0.1.0-preview.28)
+[下载 0.1.0-preview.52 预览版（Windows x64）](https://github.com/lingyu521/LYwintabs/releases/download/v0.1.0-preview.52/LYwintabs-Win10-x64-0.1.0-preview.52-Setup.exe) · [查看发布说明](https://github.com/lingyu521/LYwintabs/releases/tag/v0.1.0-preview.52)
 
-上方下载对应已发布的 preview.28。本文中的 Win10 双栏布局与收藏栏按钮对应当前源码 preview.35。
+preview.52 安装结束后在后台启用插件。双击桌面快捷方式时，由系统资源管理器打开当前用户文件夹。
 
-运行安装包，阅读最终用户许可协议并选择安装目录。插件的齿轮菜单提供主题、收藏栏显示和开机启动等设置。
+### 崩溃后导出诊断
+
+重新打开资源管理器，进入 **LYwintabs 设置 → 导出诊断日志 → 保存诊断 ZIP**。也可以从局域网互传托盘图标右键打开设置。ZIP 包含版本信息、近期运行记录和 Windows 崩溃摘要。反馈时可以附上 ZIP，以及发生时间和当时的操作。
+
+GitHub 预览包提供本地诊断导出。自行部署日志管理平台时，可按 [诊断平台接入说明](docs/diagnostics-reporting.md) 配置用户确认后逐条上报。
+
+运行安装包并阅读最终用户许可协议。安装时可选择当前用户或全用户范围。当前用户安装可自选目录，全用户安装需要管理员权限。插件的齿轮菜单提供主题、收藏栏显示和开机启动等设置。
 
 在「设置 → 界面语言」中可切换简体中文和 English。首次启动根据 Windows 显示语言选择，手动选择后会保存，并应用于资源管理器插件和局域网互传。
 
-![最终用户许可协议安装页]
+![最终用户许可协议安装页](docs/assets/eula.png)
 
 ## 功能介绍
 
@@ -63,7 +69,9 @@ Windows 11 的新建、切换和关闭标签页使用系统原生控件。横向
 
 ## 兼容性
 
-目标平台为 Windows 10 22H2 x64 和 Windows 11 x64。preview.28 已在 Windows 10 22H2（19045.6456）验证静默安装、中英文双向切换、收件弹窗和卸载，双语功能在 Windows 11 待测。preview.27 的 EULA 页面已在 Windows 10 22H2 实测，原生文件夹导航和互传自动启动已在 Windows 10 22H2 和 Windows 11 25H2 验证。
+preview.52 的安装门槛为 Windows 10 1809（构建号 17763）及以上的 x64 系统，含 Windows 11 x64。该版本已通过构建、安装脚本和启动器参数的自动化检查。覆盖安装后的弹窗、桌面快捷方式及各系统构建的实机运行有待验收。
+
+preview.28 已在 Windows 10 22H2（19045.6456）验证静默安装、中英文双向切换、收件弹窗和卸载，双语功能在 Windows 11 待测。preview.27 的 EULA 页面已在 Windows 10 22H2 实测，原生文件夹导航和互传自动启动已在 Windows 10 22H2 和 Windows 11 25H2 验证。
 
 preview.35 已在 Windows 10 22H2（19045.6456）验证浅色和深色布局、最大化和还原、窄窗口、原生功能区展开和折叠、标签切换与关闭、停用后原生布局恢复，以及默认目录下的静默安装与卸载。
 

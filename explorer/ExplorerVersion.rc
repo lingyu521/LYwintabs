@@ -1,0 +1,3 @@
+#define LYWINTABS_FILE_TYPE VFT_DLL
+#define LYWINTABS_FILE_DESCRIPTION "LYwintabs Explorer Extension"
+#include "VersionInfo.rcinc"

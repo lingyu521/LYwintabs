@@ -1,5 +1,6 @@
 #include "FolderTabs.h"
 #include "ExplorerLanguage.h"
+#include "ExplorerMenu.h"
 
 #include <commctrl.h>
 #include <gdiplus.h>
@@ -576,9 +577,13 @@ bool FolderTabs::ContextMenu(HWND source, LPARAM point)
     AppendMenuW(menu, MF_STRING, 2, ExplorerText(L"关闭标签"));
     RECT bounds{};
     GetWindowRect(source, &bounds);
-    const UINT chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-        point == -1 ? bounds.left : GET_X_LPARAM(point), point == -1 ? bounds.bottom : GET_Y_LPARAM(point),
-        0, parent_, nullptr);
+    UINT chosen;
+    {
+        const ExplorerMenu::Dispatch trace("tab_context_begin", "tab_context_returned");
+        chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point == -1 ? bounds.left : GET_X_LPARAM(point), point == -1 ? bounds.bottom : GET_Y_LPARAM(point),
+            0, parent_, nullptr);
+    }
     DestroyMenu(menu);
     if (IsWindow(parent_)) {
         if (chosen == 1) Duplicate(index);

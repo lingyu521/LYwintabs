@@ -297,6 +297,7 @@ public sealed partial class LanNode
                     session.SenderAlias, file.FileName, Interlocked.Read(ref session.ReceivedBytes), session.TotalBytes,
                     session.Files.Count, count, session.Resume is null ? "继续接收…" : "接收已暂停。", session.Directory));
             }
+            ReportCompletedFile(false, session.SenderAlias, destination, file.Size);
             context.Response.StatusCode = 200;
         }
         catch (OperationCanceledException)
