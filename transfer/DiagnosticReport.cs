@@ -1,9 +1,11 @@
 using System.Diagnostics.Eventing.Reader;
 using System.Globalization;
 using System.IO.Compression;
+using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Xml.Linq;
 using Microsoft.Win32;
 
@@ -16,6 +18,26 @@ internal sealed record DiagnosticReport(string Version, string Build, string Os,
     string Architecture, DateTimeOffset CollectedAt, bool EventScanCompleted, RuntimeRecord[] Runtime, CrashRecord[] WindowsEvents)
 {
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+
+    [JsonIgnore]
+    internal uint? ExplorerImageTimestamp { get; init; }
+
+    internal static uint? ReadExplorerImageTimestamp(string path)
+    {
+        try
+        {
+            using var file = File.OpenRead(path);
+            using var image = new PEReader(file);
+            if (image.PEHeaders is not { IsDll: true } headers) return null;
+            uint timestamp = unchecked((uint)headers.CoffHeader.TimeDateStamp);
+            return timestamp == 0 ? null : timestamp;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+            SecurityException or BadImageFormatException)
+        {
+            return null;
+        }
+    }
 
     internal static DiagnosticReport Collect()
     {
@@ -40,7 +62,11 @@ internal sealed record DiagnosticReport(string Version, string Build, string Os,
         bool readEvents = ReadCrashes(events);
         return new(DiagnosticLog.Version, releaseBuild, os, build,
             RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(), DateTimeOffset.UtcNow,
-            readEvents, DiagnosticLog.Read(), events.ToArray());
+            readEvents, DiagnosticLog.Read(), events.ToArray())
+        {
+            ExplorerImageTimestamp = ReadExplorerImageTimestamp(Path.Combine(AppContext.BaseDirectory,
+                "..", "LYwintabs.Explorer.dll"))
+        };
     }
 
     internal void Export(string path)

@@ -68,28 +68,38 @@ internal static class TransferSafety
             string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                File.WriteAllBytes(temporary, generated.Export(X509ContentType.Pfx));
-                ProtectPrivateFile(temporary);
+                WritePrivateFile(temporary, generated.Export(X509ContentType.Pfx));
                 File.Move(temporary, path, overwrite: false);
             }
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
-        // Windows Schannel needs a persisted user key. No certificate is added to a certificate store.
-        return X509CertificateLoader.LoadPkcs12FromFile(path, null,
-            X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.PersistKeySet | X509KeyStorageFlags.Exportable);
+        // Schannel needs a persisted user key. macOS can import into a temporary keychain.
+        var keyFlags = OperatingSystem.IsMacOS() ? X509KeyStorageFlags.DefaultKeySet :
+            X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.PersistKeySet | X509KeyStorageFlags.Exportable;
+        return X509CertificateLoader.LoadPkcs12FromFile(path, null, keyFlags);
     }
 
-    private static void ProtectPrivateFile(string path)
+    private static void WritePrivateFile(string path, byte[] contents)
     {
         if (OperatingSystem.IsWindows())
         {
+            File.WriteAllBytes(path, contents);
             var sid = WindowsIdentity.GetCurrent().User ?? throw new IOException("Cannot resolve current user.");
             var security = new FileSecurity();
             security.SetAccessRuleProtection(true, false);
             security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
             new FileInfo(path).SetAccessControl(security);
         }
-        else File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        else
+        {
+            using var file = new FileStream(path, new FileStreamOptions
+            {
+                Access = FileAccess.Write,
+                Mode = FileMode.CreateNew,
+                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+            });
+            file.Write(contents);
+        }
     }
 
     internal static string SafeRelativePath(string value)

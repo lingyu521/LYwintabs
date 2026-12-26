@@ -12,7 +12,9 @@ public sealed record LanPeer(string Fingerprint, string Alias, string Address, i
     public string AddressLabel => $"{Address}:{Port}";
 }
 
-public enum TransferPhase { Idle, WaitingForAcceptance, AwaitingDecision, Transferring, Completed, Rejected, Cancelled, Failed, Paused }
+public enum TransferPhase { Idle, WaitingForAcceptance, AwaitingDecision, Transferring, Completed, Rejected, Cancelled, Failed, Paused, PartiallyCompleted }
+
+internal sealed record BatchSendResult(bool AllSent, IReadOnlyList<string>? RemainingPaths);
 
 internal enum TransferStartupStep { UpdateAlias, PrepareTransferIdentity, StartListener }
 
@@ -37,7 +39,7 @@ internal sealed record DeviceInfo
 {
     public string Alias { get; init; } = "";
     public string Version { get; init; } = "2.2";
-    public string DeviceModel { get; init; } = "LYwintabs / Windows";
+    public string DeviceModel { get; init; } = OperatingSystem.IsMacOS() ? "LYwintabs / macOS" : "LYwintabs / Windows";
     public string DeviceType { get; init; } = "desktop";
     public string Fingerprint { get; init; } = "";
     public int Port { get; init; }

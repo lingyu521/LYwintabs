@@ -4,6 +4,7 @@
 #include "ExplorerMenu.h"
 #include "ExplorerIcons.h"
 #include "ExplorerPreferences.h"
+#include "ExplorerViewport.h"
 #include "AddressBookmarkButton.h"
 #include "BookmarkManager.h"
 #include "Favorites.h"
@@ -767,14 +768,15 @@ public:
     {
         const auto image = ModuleImagePath(dll);
         if (SameInstallPath(image, RegisteredExplorerPlugin(HKEY_LOCAL_MACHINE))) sharedPlugin_ = image;
-        HRESULT hr = store_.Initialize();
-        if (SUCCEEDED(hr)) {
+        const HRESULT hr = store_.Initialize();
+        if (FAILED(hr)) return hr;
+        {
             const WinRtApartment apartment;
             if (FAILED(apartment.hr)) return apartment.hr;
             dark_ = UsesDarkAppColors();
-            hr = store_.Load(items_);
+            // A damaged or temporarily locked bookmark file must not disable the tab host.
+            LoadBookmarks(items_);
         }
-        if (FAILED(hr)) return hr;
         const Gdiplus::GdiplusStartupInput graphics;
         if (Gdiplus::GdiplusStartup(&bookmarkGraphics_, &graphics, nullptr) != Gdiplus::Ok) bookmarkGraphics_ = 0;
         bar_ = CreateWindowExW(0, L"Static", L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
@@ -798,10 +800,12 @@ public:
             0, 0, 0, 0, bar_, nullptr, nullptr, nullptr);
         UpdateUtilityLabels(TTM_ADDTOOLW);
         Refresh(true);
-        const bool laidOut = topBandsHeight_ || viewSlot_.applied;
-        if (laidOut) WatchViewCreation();
-        if (laidOut && !watchedFolder_) OpenTransfer(true);
-        return laidOut ? S_OK : HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        // Win11 retains the settings message target even with no rows to reserve.
+        const bool hiddenHost = !useTabs_ && (appearance_ & HideBookmarks) && view_;
+        if (!bar_ || !(topBandsHeight_ || viewSlot_.applied || hiddenHost)) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        WatchViewCreation();
+        if (!watchedFolder_) OpenTransfer(true);
+        return S_OK;
     }
 
     void Close() { if (bar_) DestroyWindow(bar_); }
@@ -1047,6 +1051,8 @@ private:
             }
             if ((message == WM_TIMER && wParam == RefreshTimer) || message == RefreshViewLayout) {
                 if (message == RefreshViewLayout) bar->layoutQueued_ = false;
+                // Refresh may return before Observe when Explorer replaces its view.
+                if (bar->useTabs_) bar->tabs_.ExpireNavigation();
                 if (bar->DeferMenuRefresh()) return 0;
                 if (!bar->sharedPlugin_.empty() && GetTickCount64() >= bar->nextRegistrationCheck_) {
                     bar->nextRegistrationCheck_ = GetTickCount64() + 1000;
@@ -1055,6 +1061,12 @@ private:
                         bar->Detach();
                         return 0;
                     }
+                }
+                if (message == WM_TIMER && !bar->refreshing_ && bar->nextBookmarkRetry_ &&
+                    GetTickCount64() >= bar->nextBookmarkRetry_) {
+                    // Queue only once, even if a hidden bar cannot lay out yet.
+                    bar->nextBookmarkRetry_ = 0;
+                    bar->ReloadBookmarks();
                 }
                 bar->Refresh();
                 return 0;
@@ -1081,7 +1093,7 @@ private:
                 return 1;
             }
             if (message == WM_COMMAND && HIWORD(wParam) == BN_CLICKED) {
-                bar->OnCommand(LOWORD(wParam));
+                bar->OnCommand(LOWORD(wParam), reinterpret_cast<HWND>(lParam));
                 return 0;
             }
             if (message == WM_NCHITTEST && bar->OnBookmarkStrip({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
@@ -1108,11 +1120,7 @@ private:
         return DefSubclassProc(window, message, wParam, lParam);
     }
 
-    struct ViewSlot {
-        RECT native{};
-        RECT reserved{};
-        bool applied = false;
-    };
+    using ViewSlot = ExplorerViewport::ViewSlot;
 
     static LRESULT CALLBACK ViewCreationProc(int code, WPARAM wParam, LPARAM lParam)
     {
@@ -1160,7 +1168,7 @@ private:
 
     bool DeferMenuRefresh() const noexcept
     {
-        return fileViewContext_.DefersRefresh(GetTickCount64()) || ExplorerMenu::Active();
+        return activeBookmarkPopup_ || fileViewContext_.DefersRefresh(GetTickCount64()) || ExplorerMenu::Active();
     }
 
     void StopWatchingViewCreation()
@@ -1219,6 +1227,25 @@ private:
         if (bar_ && !layoutQueued_) layoutQueued_ = PostMessageW(bar_, RefreshViewLayout, 0, 0) != FALSE;
     }
 
+    LONG VisibleViewBottom(HWND parent, const RECT& view) const
+    {
+        LONG bottom = view.bottom;
+        // Explorer can clip the view at an ancestor's client edge or a native status bar.
+        for (HWND container = parent; container; container = GetAncestor(container, GA_PARENT)) {
+            RECT client{};
+            if (GetClientRect(container, &client)) {
+                MapWindowPoints(container, parent, reinterpret_cast<POINT*>(&client), 2);
+                bottom = std::min(bottom, client.bottom);
+            }
+            for (HWND status = nullptr; (status = FindWindowExW(container, status, STATUSCLASSNAMEW, nullptr));) {
+                if (IsWindowVisible(status))
+                    bottom = ExplorerViewport::LimitAtStatusBar(view, RectIn(status, parent), bottom);
+            }
+            if (container == root_) break;
+        }
+        return bottom;
+    }
+
     bool PositionFileView(HWND window, const RECT& bounds)
     {
         movingView_ = true;
@@ -1233,15 +1260,15 @@ private:
         const HWND parent = GetParent(window);
         const RECT current = RectIn(window, parent);
         const RECT bookmarks = RectIn(bar_, parent);
-        if (current.top >= bookmarks.bottom || current.left >= bookmarks.right || current.right <= bookmarks.left) return;
-        RECT native = current;
-        if (viewSlot_.applied && native.top == viewSlot_.reserved.top) native.top = viewSlot_.native.top;
-        if (!CanReserve(native, reservedHeight_)) return;
+        const RECT native = ExplorerViewport::NativeBounds(current, viewSlot_);
+        const LONG bottom = VisibleViewBottom(parent, native);
+        if (!CanReserve(native, reservedHeight_, bottom)) return;
 
         // A native placement using SWP_NOSENDCHANGING bypasses the pre-placement callback.
-        RECT reserved = native;
-        reserved.top = std::max<LONG>(native.top + reservedHeight_, bookmarks.bottom);
-        if (reserved.bottom <= reserved.top) return;
+        RECT reserved = ExplorerViewport::ReservedBounds(native, reservedHeight_, bottom);
+        if (reserved.left < bookmarks.right && reserved.right > bookmarks.left)
+            reserved.top = std::max<LONG>(reserved.top, bookmarks.bottom);
+        if (reserved.bottom <= reserved.top || EqualRect(&reserved, &current)) return;
         if (PositionFileView(window, reserved) && window == view_) viewSlot_ = {native, reserved, true};
     }
 
@@ -1254,30 +1281,17 @@ private:
         const bool sizes = !(position.flags & SWP_NOSIZE);
         if (!moves && !sizes && slot->applied) return;
 
-        const RECT current = RectIn(window, GetParent(window));
-        const LONG x = moves ? position.x : current.left;
-        const LONG y = moves ? position.y : current.top;
-        const LONG width = sizes ? position.cx : current.right - current.left;
-        const LONG viewHeight = sizes ? position.cy : current.bottom - current.top;
-        // Keep the Explorer slot separate from the already-inset view to avoid applying the row twice.
-        const LONG top = slot->applied && y == slot->reserved.top ? slot->native.top : y;
-        const LONG bottom = sizes ? y + viewHeight :
-            top + (slot->applied ? slot->native.bottom - slot->native.top : viewHeight);
-        const RECT native{x, top, x + width, bottom};
-        if (!CanReserve(native, reservedHeight_)) return;
+        const HWND parent = GetParent(window);
+        const RECT current = RectIn(window, parent);
+        RECT native = ExplorerViewport::ProposedBounds(current, position, *slot);
+        const LONG bottom = VisibleViewBottom(parent, native);
+        // Do not cache a bottom-edge overrun from adding a new height to the inset origin.
+        if (!moves && sizes && slot->applied && native.bottom > slot->native.bottom && native.bottom > bottom)
+            native.bottom = std::max(bottom, slot->native.bottom);
+        if (!CanReserve(native, reservedHeight_, bottom)) return;
 
-        RECT reserved = native;
-        reserved.top += reservedHeight_;
-        if (reserved.top != y) {
-            position.x = x;
-            position.y = reserved.top;
-            position.flags &= ~SWP_NOMOVE;
-        }
-        if (reserved.bottom - reserved.top != viewHeight) {
-            position.cx = width;
-            position.cy = reserved.bottom - reserved.top;
-            position.flags &= ~SWP_NOSIZE;
-        }
+        const RECT reserved = ExplorerViewport::ReservedBounds(native, reservedHeight_, bottom);
+        ExplorerViewport::ApplyBounds(current, reserved, position);
         *slot = {native, reserved, true};
     }
 
@@ -1326,6 +1340,7 @@ private:
         HWND window = nullptr;
         LONG placedTop = 0;
         int inset = 0;
+        LONG placedBottom = 0;
     };
 
     static LRESULT CALLBACK NativeBandProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
@@ -1344,17 +1359,28 @@ private:
         if (!bar->topBandsHeight_ || bar->movingTopBands_ || bar->detaching_ || band.window != window) return result;
         if (message == WM_WINDOWPOSCHANGING && lParam) {
             auto& position = *reinterpret_cast<WINDOWPOS*>(lParam);
-            if (!(position.flags & (SWP_NOMOVE | SWP_HIDEWINDOW))) {
-                if (index == 0 && position.y != band.placedTop) bar->nativeRibbonTop_ = position.y;
-                if (const auto top = bar->NativeBandTop(index)) {
-                    position.y = *top + bar->topBandsHeight_;
-                    band.placedTop = position.y;
-                    band.inset = bar->topBandsHeight_;
+            if (!(position.flags & SWP_HIDEWINDOW)) {
+                const bool moves = !(position.flags & SWP_NOMOVE);
+                const bool sizes = !(position.flags & SWP_NOSIZE);
+                if (moves) {
+                    if (index == 0 && position.y != band.placedTop) bar->nativeRibbonTop_ = position.y;
+                    if (const auto top = bar->NativeBandTop(index)) {
+                        position.y = *top + bar->topBandsHeight_;
+                        band.placedTop = position.y;
+                        band.inset = bar->topBandsHeight_;
+                    }
                 }
-                if (index == 2 && !(position.flags & SWP_NOSIZE)) {
+                if (index == 2 && (moves || sizes)) {
+                    const RECT current = RectIn(window, bar->root_);
+                    const LONG left = moves ? position.x : current.left;
+                    const LONG top = moves ? position.y : current.top;
+                    const LONG width = sizes ? position.cx : current.right - current.left;
                     RECT client{};
-                    GetClientRect(bar->root_, &client);
-                    position.cy = std::max<LONG>(0, client.bottom + bar->nativeBodyBottomGap_ - position.y);
+                    if (GetClientRect(bar->root_, &client)) {
+                        const RECT body{left, top, left + width, client.bottom + bar->nativeBodyBottomGap_};
+                        band.placedBottom = std::max(top, bar->VisibleViewBottom(bar->root_, body));
+                        ExplorerViewport::ApplyBounds(current, {left, top, left + width, band.placedBottom}, position);
+                    }
                 }
             }
         }
@@ -1421,8 +1447,12 @@ private:
         const RECT ribbon = RectIn(topBands_[0].window, root_);
         bounds = {ribbon.left, nativeRibbonTop_, ribbon.right, nativeRibbonTop_ + height};
         const auto bodyTop = NativeBandTop(2);
-        const LONG bodyBottom = client.bottom + nativeBodyBottomGap_;
-        if (!bodyTop || bounds.right - bounds.left < Scale(160) || bodyBottom - *bodyTop < height + Scale(52) ||
+        if (!bodyTop) return false;
+        RECT body = RectIn(topBands_[2].window, root_);
+        body.top = *bodyTop;
+        body.bottom = client.bottom + nativeBodyBottomGap_;
+        const LONG bodyBottom = VisibleViewBottom(root_, body);
+        if (bounds.right - bounds.left < Scale(160) || bodyBottom - *bodyTop < height + Scale(52) ||
             !LayoutTabStrip(bounds.right - bounds.left, tabsHeight)) return false;
 
         LONG top = bounds.bottom;
@@ -1446,6 +1476,7 @@ private:
             }
             band.placedTop = desired[index].top;
             band.inset = height;
+            band.placedBottom = desired[index].bottom;
         }
         movingTopBands_ = false;
         topBandsHeight_ = height;
@@ -1463,6 +1494,11 @@ private:
             if (band.inset && rect.top == band.placedTop) {
                 rect.top -= band.inset;
                 if (index != 2) rect.bottom -= band.inset;
+                else if (rect.bottom == band.placedBottom) {
+                    RECT client{};
+                    if (GetClientRect(root_, &client))
+                        rect.bottom = std::max(rect.top, client.bottom + nativeBodyBottomGap_);
+                }
                 restored = MoveTo(band.window, rect, nullptr, LayoutFlags | SWP_NOSENDCHANGING) && restored;
             }
             RemoveWindowSubclass(band.window, NativeBandProc, index);
@@ -1552,6 +1588,8 @@ private:
             SetWindowPos(bar_, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
         }
         if (buttonsDirty_ || width != buttonsWidth_ || inlineTabsHeight != buttonsTop_) {
+            // A notification sent from a child window during layout must survive this pass.
+            buttonsDirty_ = false;
             if (favoritesHeight) {
                 LayoutButtons(width, inlineTabsHeight, height);
             } else {
@@ -1565,7 +1603,6 @@ private:
             }
             buttonsWidth_ = width;
             buttonsTop_ = inlineTabsHeight;
-            buttonsDirty_ = false;
             InvalidateRect(bar_, nullptr, FALSE);
         }
         if (useTabs_) {
@@ -1618,9 +1655,9 @@ private:
         if (bar_) RedrawWindow(bar_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 
-    bool CanReserve(const RECT& slot, int height) const
+    bool CanReserve(const RECT& slot, int height, LONG bottom) const
     {
-        return slot.bottom - slot.top >= height * 2 && slot.right - slot.left >= Scale(160);
+        return bottom > slot.top && bottom - slot.top >= height * 2 && slot.right - slot.left >= Scale(160);
     }
 
     bool HasCoveringSibling(const RECT& bounds) const
@@ -1639,32 +1676,23 @@ private:
         const HWND parent = GetParent(view_);
         const RECT current = RectIn(view_, parent);
         auto& slot = viewSlot_;
-        if (!slot.applied) {
-            slot.native = current;
-        } else if (!EqualRect(&current, &slot.reserved)) {
-            // Explorer can resize the view without moving its top edge.
-            const LONG top = current.top == slot.reserved.top ? slot.native.top : current.top;
-            slot.native = current;
-            slot.native.top = top;
-        }
-
-        if (!CanReserve(slot.native, height)) {
+        const RECT native = ExplorerViewport::NativeBounds(current, slot);
+        const LONG bottom = height ? VisibleViewBottom(parent, native) : native.bottom;
+        if (height && !CanReserve(native, height, bottom)) {
             reservedHeight_ = 0;
             DetachPendingView();
             DetachView();
             ShowWindow(bar_, SW_HIDE);
             return false;
         }
-        RECT adjusted = slot.native;
-        adjusted.top += height;
+        const RECT adjusted = ExplorerViewport::ReservedBounds(native, height, bottom);
         const HWND view = view_;
         if (!EqualRect(&current, &adjusted) && !PositionFileView(view, adjusted)) return false;
         if (!bar_ || view_ != view) return false;
-        slot.reserved = adjusted;
-        slot.applied = true;
+        slot = {native, adjusted, height != 0};
         reservedHeight_ = height;
 
-        bounds = {slot.native.left, slot.native.top, slot.native.right, adjusted.top};
+        bounds = {native.left, native.top, native.right, adjusted.top};
         MapWindowPoints(parent, root_, reinterpret_cast<POINT*>(&bounds), 2);
         return true;
     }
@@ -1689,7 +1717,6 @@ private:
         UINT_PTR subclassId, DWORD_PTR context)
     {
         const ComPtr<FavoritesBar> bar(reinterpret_cast<FavoritesBar*>(context));
-        const bool tracking = bar->bookmarkDrag_ && bar->bookmarkDrag_->source == window;
         try {
             if (message == WM_MOUSEMOVE && !(wParam & MK_LBUTTON) && bar->hoveredBookmark_ != window) {
                 TRACKMOUSEEVENT leave{sizeof(leave), TME_LEAVE, window, 0};
@@ -1698,16 +1725,17 @@ private:
                 bar->SetHoveredBookmark(nullptr);
             }
             if (message == WM_LBUTTONDOWN) {
+                if (!bar->BookmarkForButton(window)) return 0;
                 POINT pointer{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 ClientToScreen(window, &pointer);
                 bar->bookmarkDrag_ = BookmarkDrag{window, pointer};
-            } else if (tracking) {
+            } else if (bar->bookmarkDrag_ && bar->bookmarkDrag_->source == window) {
                 if (message == WM_MOUSEMOVE && (wParam & MK_LBUTTON) && GetCapture() == window &&
                     bar->UpdateBookmarkDrag(window, lParam)) return 0;
                 if (message == WM_LBUTTONUP) {
                     if (bar->bookmarkDrag_->dragging) {
                         bar->UpdateBookmarkDrag(window, lParam);
-                        bar->FinishBookmarkDrag(true);
+                        if (bar->bookmarkDrag_ && bar->bookmarkDrag_->source == window) bar->FinishBookmarkDrag(true);
                         return 0;
                     }
                     bar->bookmarkDrag_.reset();
@@ -1746,24 +1774,28 @@ private:
 
     const Favorite* BookmarkForButton(HWND button) const
     {
+        if (!bookmarksReady_ || !button || !bar_ || detaching_) return nullptr;
         const int id = GetDlgCtrlID(button);
         if (id < FirstFavorite) return nullptr;
         const auto index = static_cast<size_t>(id - FirstFavorite);
-        return index < buttons_.size() && index < rootItems_.size() && buttons_[index] == button ?
-            &items_[rootItems_[index]] : nullptr;
+        if (index >= buttons_.size() || buttons_[index] != button || index >= rootItems_.size()) return nullptr;
+        const size_t row = rootItems_[index];
+        return row < items_.size() && items_[row].parentId.empty() ? &items_[row] : nullptr;
     }
 
     bool UpdateBookmarkDrag(HWND window, LPARAM position)
     {
         POINT pointer{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
         ClientToScreen(window, &pointer);
-        auto& drag = *bookmarkDrag_;
-        if (!drag.dragging) {
-            if (std::abs(pointer.x - drag.start.x) < std::max(1, GetSystemMetricsForDpi(SM_CXDRAG, dpi_)) &&
-                std::abs(pointer.y - drag.start.y) < std::max(1, GetSystemMetricsForDpi(SM_CYDRAG, dpi_))) return false;
-            drag.dragging = true;
+        if (!bookmarkDrag_ || bookmarkDrag_->source != window) return false;
+        if (!bookmarkDrag_->dragging) {
+            const auto start = bookmarkDrag_->start;
+            if (std::abs(pointer.x - start.x) < std::max(1, GetSystemMetricsForDpi(SM_CXDRAG, dpi_)) &&
+                std::abs(pointer.y - start.y) < std::max(1, GetSystemMetricsForDpi(SM_CYDRAG, dpi_))) return false;
+            bookmarkDrag_->dragging = true;
             SetHoveredBookmark(nullptr);
             SendMessageW(window, BM_SETSTATE, FALSE, 0);
+            if (!bookmarkDrag_ || bookmarkDrag_->source != window) return true;
         }
         HWND target = nullptr;
         BookmarkDrop drop = BookmarkDrop::Before;
@@ -1784,6 +1816,8 @@ private:
             if (IsWindowVisible(more_) && GetWindowRect(more_, &overflow) && PtInRect(&overflow, pointer)) target = nullptr;
         }
         if (target == window) target = nullptr;
+        if (!bookmarkDrag_ || bookmarkDrag_->source != window) return true;
+        auto& drag = *bookmarkDrag_;
         if (drag.target != target || drag.drop != drop) {
             if (drag.target) InvalidateRect(drag.target, nullptr, FALSE);
             drag.target = target;
@@ -1795,11 +1829,12 @@ private:
 
     void FinishBookmarkDrag(bool commit)
     {
+        const auto revision = bookmarkRevision_;
         const auto drag = std::exchange(bookmarkDrag_, std::nullopt);
         if (!drag) return;
         if (drag->target) InvalidateRect(drag->target, nullptr, FALSE);
         if (GetCapture() == drag->source) ReleaseCapture();
-        if (!commit || !drag->dragging || !drag->target || !bar_) return;
+        if (!commit || revision != bookmarkRevision_ || !drag->dragging || !drag->target || !bar_) return;
         const auto* source = BookmarkForButton(drag->source);
         const auto* target = BookmarkForButton(drag->target);
         if (!source || !target) return;
@@ -1819,6 +1854,8 @@ private:
         const auto palette = BookmarkColors(dark_, useTabs_);
         const Favorite* bookmark = BookmarkForButton(button.hwndItem);
         const bool folder = bookmark && bookmark->IsFolder();
+        // Shell icon lookup below can pump messages and replace the underlying view.
+        const std::wstring name = bookmark ? bookmark->name : std::wstring{};
         const bool pressed = (button.itemState & ODS_SELECTED) != 0;
         const bool hovered = button.hwndItem == hoveredBookmark_ || (button.itemState & ODS_HOTLIGHT);
         const bool focus = (button.itemState & ODS_FOCUS) && !(button.itemState & ODS_NOFOCUSRECT);
@@ -1863,7 +1900,7 @@ private:
 
         wchar_t utilityLabel[24]{};
         if (!bookmark) GetWindowTextW(button.hwndItem, utilityLabel, ARRAYSIZE(utilityLabel));
-        const wchar_t* label = bookmark ? bookmark->name.c_str() : utilityLabel;
+        const wchar_t* label = bookmark ? name.c_str() : utilityLabel;
         const COLORREF text = palette.highContrast && (pressed || hovered) ? GetSysColor(COLOR_HIGHLIGHTTEXT) : palette.text;
         RECT area = button.rcItem;
         InflateRect(&area, -Scale(bookmark ? BookmarkInset : 4), 0);
@@ -1947,6 +1984,7 @@ private:
 
     void LayoutButtons(int width, int top, int height)
     {
+        bookmarksReady_ = false;
         FinishBookmarkDrag(false);
         SetHoveredBookmark(nullptr);
         const int gap = Scale(6);
@@ -1967,6 +2005,31 @@ private:
         }
         bookmarkDividerX_ = left > gap && left + gap < width ? left : 0;
         if (bookmarkDividerX_) left += Scale(8);
+        if (reloadPending_) {
+            // Keep the live rows and HWND bindings together until layout can replace both.
+            const auto revision = bookmarkRevision_;
+            std::vector<Favorite> next;
+            if (pendingBookmarks_) {
+                nextBookmarkRetry_ = 0;
+                bookmarkRetryDelay_ = 1000;
+                next = std::move(*pendingBookmarks_);
+                pendingBookmarks_.reset();
+            } else {
+                const WinRtApartment apartment;
+                if (FAILED(apartment.hr) || !LoadBookmarks(next)) {
+                    for (const HWND button : buttons_) ShowWindow(button, SW_HIDE);
+                    ShowWindow(more_, SW_HIDE);
+                    return;
+                }
+            }
+            if (!bar_ || detaching_ || revision != bookmarkRevision_) return;
+            reloadPending_ = false;
+            // Never recycle a child HWND for a different ID. A late BN_CLICKED carries the old handle.
+            for (const HWND button : buttons_) DestroyWindow(button);
+            buttons_.clear();
+            items_.swap(next);
+        }
+        if (!bar_ || detaching_) return;
         const HDC dc = GetDC(bar_);
         const HGDIOBJ oldFont = dc ? SelectObject(dc, BarFont()) : nullptr;
         const auto releaseDc = [window = bar_, oldFont](HDC drawing) {
@@ -2012,6 +2075,7 @@ private:
         } else {
             ShowWindow(more_, SW_HIDE);
         }
+        bookmarksReady_ = !reloadPending_ && bar_ && !detaching_;
     }
 
     void OpenFavorite(const std::wstring& path)
@@ -2046,26 +2110,29 @@ private:
 
     void ShowBookmarksPopup(POINT point, std::wstring_view parent, size_t first = 0, UINT align = TPM_LEFTALIGN)
     {
-        if (activeBookmarkPopup_ || !bar_) return;
+        if (activeBookmarkPopup_ || !bar_ || !bookmarksReady_) return;
+        const auto revision = bookmarkRevision_;
         BookmarkMenu menu(CreatePopupMenu(), DestroyMenu);
         if (!menu) return;
         BookmarkPopup popup;
         popup.menu = menu.get();
+        UINT chosen;
         {
+            activeBookmarkPopup_ = &popup;
+            struct ResetPopup {
+                BookmarkPopup*& active;
+                ~ResetPopup() { active = nullptr; }
+            } reset{activeBookmarkPopup_};
             BookmarkChildren children;
             for (const auto& item : items_) children[item.parentId].push_back(&item);
             AppendBookmarkMenu(menu.get(), children, parent, first, popup.targets);
-        }
-        activeBookmarkPopup_ = &popup;
-        // Left clicks open bookmarks. Right clicks are handled by WM_MENURBUTTONUP.
-        UINT chosen;
-        {
+            if (!bar_ || !bookmarksReady_ || revision != bookmarkRevision_) return;
+            // Left clicks open bookmarks. Right clicks are handled by WM_MENURBUTTONUP.
             const ExplorerMenu::Dispatch trace("bookmark_popup_begin", "bookmark_popup_returned");
             chosen = TrackPopupMenuEx(menu.get(), TPM_RETURNCMD | align, point.x, point.y, bar_, nullptr);
         }
-        activeBookmarkPopup_ = nullptr;
-        if (!bar_) return;
-        if (popup.contextAction) {
+        if (!bar_ || !bookmarksReady_ || revision != bookmarkRevision_) return;
+        if (popup.contextAction && popup.contextToken && popup.contextToken <= popup.targets.size()) {
             ApplyBookmarkAction(popup.targets[popup.contextToken - 1], popup.contextAction, popup.contextPoint);
         } else if (chosen && chosen <= popup.targets.size()) {
             const auto bookmark = std::ranges::find(items_, popup.targets[chosen - 1], &Favorite::id);
@@ -2089,6 +2156,7 @@ private:
     {
         auto* popup = activeBookmarkPopup_;
         if (!popup || popup->contextAction || !source || !ContainsMenu(popup->menu, source)) return false;
+        if (!bookmarksReady_) return true;
         MENUITEMINFOW info{sizeof(info)};
         info.fMask = MIIM_DATA | MIIM_STATE;
         if (!GetMenuItemInfoW(source, position, TRUE, &info) || (info.fState & MFS_DISABLED) ||
@@ -2098,7 +2166,7 @@ private:
         POINT point{};
         if (!GetCursorPos(&point)) return true;
         const UINT action = PickBookmarkAction(item->IsFolder(), point, TPM_RECURSE);
-        if (action && bar_) {
+        if (action && bar_ && bookmarksReady_) {
             popup->contextAction = action;
             popup->contextToken = info.dwItemData;
             popup->contextPoint = point;
@@ -2122,39 +2190,74 @@ private:
                 BarProperty, &dll) && ShowBookmarkAdd(root_, dll, store_, std::move(item))) BookmarksEdited();
     }
 
-    void SaveFavorite(FavoriteChange change, const Favorite& item, BookmarkPosition position = {})
+    void SaveFavorite(FavoriteChange change, const Favorite& item, BookmarkPosition position = {},
+        const Favorite* original = nullptr)
     {
+        std::optional<Favorite> expected;
+        if (original) {
+            expected = *original;
+        } else if (change != FavoriteChange::Add) {
+            const auto existing = std::ranges::find(items_, item.id, &Favorite::id);
+            if (existing == items_.end()) return;
+            expected = *existing;
+        }
+        std::vector<Favorite> updated;
+        const auto revision = bookmarkRevision_;
         HRESULT hr;
-        {
+        for (;;) {
             const WinRtApartment apartment;
-            hr = SUCCEEDED(apartment.hr) ? store_.Update(change, item, items_, position) : apartment.hr;
+            hr = SUCCEEDED(apartment.hr) ?
+                store_.Update(change, item, updated, position, expected ? &*expected : nullptr) : apartment.hr;
+            if (hr != HRESULT_FROM_WIN32(ERROR_BUSY)) break;
+            const auto prompt = ReadUiLanguage() == UiLanguage::English ?
+                L"Another window is saving bookmarks. Retry this change?" : L"其他窗口正在保存书签。是否重试本次修改？";
+            if (!bar_ || MessageBoxW(root_, prompt, L"LYwintabs", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY ||
+                !bar_ || detaching_) return;
         }
         if (FAILED(hr)) {
             const wchar_t* message = ExplorerText(L"收藏保存失败。");
-            if (hr == HRESULT_FROM_WIN32(ERROR_DIR_NOT_EMPTY)) {
+            if (hr == HRESULT_FROM_WIN32(ERROR_RETRY)) {
+                message = ExplorerText(L"书签或目标文件夹已更改。请重新选择后再试。");
+            } else if (hr == HRESULT_FROM_WIN32(ERROR_DIR_NOT_EMPTY)) {
                 message = ExplorerText(L"请先在书签管理器里移走或移除文件夹内的书签。");
             } else if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
-                message = ExplorerText(L"目标文件夹中已有相同地址的书签。");
+                message = item.IsFolder() ? ExplorerText(L"这里已有同名的书签文件夹。") :
+                    ExplorerText(L"目标文件夹中已有相同地址的书签。");
             } else if (change == FavoriteChange::Move) {
                 message = ExplorerText(L"无法移动书签，请确认目标文件夹及其嵌套层数。");
             }
             if (bar_) MessageBoxW(root_, message, L"LYwintabs", MB_ICONWARNING);
-            if (bar_ && change == FavoriteChange::Move) ReloadBookmarks();
+            if (bar_ && (change == FavoriteChange::Move || hr == HRESULT_FROM_WIN32(ERROR_RETRY))) ReloadBookmarks();
             return;
         }
-        buttonsDirty_ = true;
-        Refresh();
+        if (revision == bookmarkRevision_) ReloadBookmarks(std::move(updated));
+        else ReloadBookmarks();
         if (hr == S_OK) BroadcastToOtherBars(root_, BookmarksChangedMessage());
     }
 
-    void ReloadBookmarks()
+    bool LoadBookmarks(std::vector<Favorite>& items)
     {
-        const WinRtApartment apartment;
-        std::vector<Favorite> updated;
-        if (FAILED(apartment.hr) || FAILED(store_.Load(updated))) return;
-        items_.swap(updated);
+        // Retry only after a failed read. Back off for persistently invalid files.
+        nextBookmarkRetry_ = 0;
+        if (SUCCEEDED(store_.Load(items))) {
+            bookmarkRetryDelay_ = 1000;
+            return true;
+        }
+        nextBookmarkRetry_ = GetTickCount64() + bookmarkRetryDelay_;
+        bookmarkRetryDelay_ = std::min<DWORD>(bookmarkRetryDelay_ * 2, 30000);
+        return false;
+    }
+
+    void ReloadBookmarks(std::optional<std::vector<Favorite>> updated = std::nullopt)
+    {
+        ++bookmarkRevision_;
+        nextBookmarkRetry_ = 0;
+        bookmarksReady_ = false;
+        reloadPending_ = true;
+        pendingBookmarks_ = std::move(updated);
         buttonsDirty_ = true;
-        Refresh();
+        FinishBookmarkDrag(false);
+        QueueLayout();
     }
 
     void BookmarksEdited()
@@ -2211,7 +2314,7 @@ private:
 
     void ApplyBookmarkAction(std::wstring_view id, UINT selected, POINT expandAt)
     {
-        if (!bar_ || !selected) return;
+        if (!bar_ || !selected || !bookmarksReady_) return;
         const auto latest = std::ranges::find(items_, id, &Favorite::id);
         if (latest == items_.end()) return;
         auto item = *latest;
@@ -2223,13 +2326,12 @@ private:
                 MessageBoxW(root_, ExplorerText(L"无法在新标签中打开这个收藏。"), L"LYwintabs", MB_ICONWARNING);
             }
         } else if (selected == Edit) {
-            const auto oldName = item.name;
-            const auto oldPath = item.path;
+            const Favorite original = item;
             HMODULE dll = nullptr;
             if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                     BarProperty, &dll) &&
-                ShowBookmarkEdit(root_, dll, item) && bar_ && (item.name != oldName || item.path != oldPath)) {
-                SaveFavorite(item.IsFolder() ? FavoriteChange::Rename : FavoriteChange::Update, item);
+                ShowBookmarkEdit(root_, dll, item) && bar_ && (item.name != original.name || item.path != original.path)) {
+                SaveFavorite(item.IsFolder() ? FavoriteChange::Rename : FavoriteChange::Update, item, {}, &original);
             }
         } else if (selected == Remove) {
             SaveFavorite(FavoriteChange::Remove, item);
@@ -2241,12 +2343,14 @@ private:
         const auto* item = BookmarkForButton(button);
         if (!item) return false;
         const std::wstring id = item->id;
+        const bool folder = item->IsFolder();
+        const auto revision = bookmarkRevision_;
         RECT bounds{};
         if (!GetWindowRect(button, &bounds)) return true;
         const POINT anchor{bounds.left, bounds.bottom};
         const POINT pointer = position == -1 ? anchor : POINT{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
-        const UINT action = PickBookmarkAction(item->IsFolder(), pointer);
-        ApplyBookmarkAction(id, action, anchor);
+        const UINT action = PickBookmarkAction(folder, pointer);
+        if (revision == bookmarkRevision_) ApplyBookmarkAction(id, action, anchor);
         return true;
     }
 
@@ -2298,21 +2402,21 @@ private:
             MessageBoxW(root_, ExplorerText(L"无法打开局域网互传。请重新运行 LYwintabs 安装包以修复组件。"), L"LYwintabs", MB_OK | MB_ICONERROR);
     }
 
-    void OnCommand(WORD command)
+    void OnCommand(WORD command, HWND source)
     {
         if (command == AddCommand) {
             AddCurrentFavorite();
         } else if (command == SettingsCommand) {
             OpenSettings();
         } else if (command == MoreCommand) {
-            OpenBookmarksMenu(more_, {}, buttons_.size());
+            if (bookmarksReady_ && source == more_) OpenBookmarksMenu(more_, {}, buttons_.size());
         } else if (command == TransferCommand) {
             OpenTransfer();
         } else if (command >= FirstFavorite) {
-            const size_t index = command - FirstFavorite;
-            if (index >= buttons_.size() || index >= rootItems_.size()) return;
-            const auto item = items_[rootItems_[index]];
-            if (item.IsFolder()) OpenBookmarksMenu(buttons_[index], item.id);
+            const auto* bound = BookmarkForButton(source);
+            if (!bound || GetDlgCtrlID(source) != command) return;
+            const auto item = *bound;
+            if (item.IsFolder()) OpenBookmarksMenu(source, item.id);
             else OpenFavorite(item.path);
         }
     }
@@ -2373,6 +2477,12 @@ private:
     FolderTabs tabs_;
     AddressBookmarkButton addressStar_;
     Favorites store_;
+    ULONGLONG nextBookmarkRetry_ = 0;
+    DWORD bookmarkRetryDelay_ = 1000;
+    ULONGLONG bookmarkRevision_ = 0;
+    bool bookmarksReady_ = false;
+    bool reloadPending_ = false;
+    std::optional<std::vector<Favorite>> pendingBookmarks_;
     std::vector<Favorite> items_;
     std::vector<size_t> rootItems_;
     std::vector<HWND> buttons_;

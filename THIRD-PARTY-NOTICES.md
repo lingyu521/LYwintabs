@@ -13,3 +13,7 @@ LYwintabs 由王凌宇开发，以 Apache License 2.0 发布，完整条款见�
 源码中的图标归属、许可文本及安装工具许可副本位于 `explorer/assets/`。自包含发布所用的 .NET 许可及随附声明来自相应版本的运行库包。
 
 局域网互传组件沿用同作者 LYIsland 的 C# 实现，设备发现与传输参考 LocalSend v2 公开协议。[LocalSend 协议规范](https://github.com/localsend/protocol)
+
+## macOS 互传应用
+
+macOS 包含 Avalonia 和 MicroCom（MIT），以及 SkiaSharp、HarfBuzzSharp 和所用原生库。各包的许可原文及随附的第三方声明位于 `.app/Contents/Resources/Licenses/`，该目录也包含自包含 .NET 和 ASP.NET Core 运行时的许可文件。[Avalonia 许可](https://github.com/AvaloniaUI/Avalonia/blob/03bd7e694d8ae1247663b8a9a36f536f785c2bd3/licence.md) · [MicroCom 许可](https://github.com/kekekeks/MicroCom/blob/master/LICENSE)

@@ -21,10 +21,12 @@ Explorer 崩溃可能由系统、其他扩展或本插件引起。用户需要�
 
 ## 影响与验证
 
+Windows preview.56 的 Explorer 崩溃候选同时要求故障模块、模块时间戳和进程生命周期内的当前版本挂接证据一致。菜单记录、混合版本、缺少标识的历史摘要仅供本地排查。旧待发事件重试时再次核对归因。保留原删除凭证，不增加上传字段。20 条合成断言通过。GitHub preview.56 未配置在线上报端点。
+
 本记录对应仓库工作树中的诊断实现。修改诊断字段、归因规则、端点或回执协议时，应与服务端契约一同核对。验证无端点和用户拒绝时的网络行为、导出字段、回执匹配与重试。线上接收和删除效果以对应版本的部署验证为准。[接入与事件码](../diagnostics-reporting.md)
 
 Windows preview.50 候选添加 Explorer 菜单进入与返回记录，通过有界后台任务写入本地日志，供诊断 ZIP 使用。菜单记录保留阶段、进程与线程信息，上报继续使用既有归因筛选。实机效果待依项目流程验收。[菜单记录](../../explorer/ExplorerMenu.h) · [本地导出](../../transfer/DiagnosticLog.cs)
 
 preview.51 将本地诊断补充到受插件管理的 Explorer 文件视图及其子窗口，复用同一 Explorer 线程已有的消息观察点，并记录能观察到的菜单准备阶段。实际卡死位置仍由实机时间与事件顺序判定。[挂接与刷新](../../explorer/FavoritesBar.cpp)
 
-GitHub preview.52 打包时省略 `DiagnosticsConfig` 参数，保留诊断 ZIP 本地导出。测试环境端点由内部候选包单独配置。
+GitHub preview.52 打包时省略 `DiagnosticsConfig` 参数，保留诊断 ZIP 本地导出。测试环境端点由内部候选包单独配置。[公开预发布](https://github.com/lingyu521/LYwintabs/releases/tag/v0.1.0-preview.52)

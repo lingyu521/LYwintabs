@@ -113,6 +113,32 @@ bool HasAddress(const std::vector<Favorite>& items, const std::wstring& path, co
     });
 }
 
+std::wstring_view TrimFolderName(std::wstring_view name)
+{
+    // Match the bookmark editor's treatment of leading and trailing whitespace.
+    const auto first = name.find_first_not_of(L" \t");
+    return first == std::wstring_view::npos ? std::wstring_view{} :
+        name.substr(first, name.find_last_not_of(L" \t") - first + 1);
+}
+
+bool SameFolderName(std::wstring_view left, std::wstring_view right)
+{
+    left = TrimFolderName(left);
+    right = TrimFolderName(right);
+    if (left.empty() || right.empty()) return left.empty() && right.empty();
+    return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+        right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+bool HasFolderName(const std::vector<Favorite>& items, std::wstring_view name, std::wstring_view parentId,
+    std::wstring_view exceptId = {})
+{
+    return std::ranges::any_of(items, [&](const Favorite& existing) {
+        return existing.IsFolder() && existing.id != exceptId && existing.parentId == parentId &&
+            SameFolderName(existing.name, name);
+    });
+}
+
 } // namespace
 
 bool IsBookmarkPath(std::wstring_view path) noexcept
@@ -250,7 +276,7 @@ HRESULT Favorites::Save(const std::vector<Favorite>& items) const
 }
 
 HRESULT Favorites::Update(FavoriteChange change, const Favorite& item, std::vector<Favorite>& items,
-    BookmarkPosition position) const
+    BookmarkPosition position, const Favorite* expected) const
 {
     if (file_.empty()) return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
     if (!CreateDirectoryW(directory_.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
@@ -259,15 +285,12 @@ HRESULT Favorites::Update(FavoriteChange change, const Favorite& item, std::vect
 
     // Opening the lock file with exclusive sharing serializes updates to this particular store.
     const auto lockPath = directory_ + L"\\favorites.lock";
-    File lock;
-    for (int attempt = 0; attempt < 15; ++attempt) {
-        lock.reset(CreateFileW(lockPath.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL, nullptr));
-        if (lock.get() != INVALID_HANDLE_VALUE) break;
-        if (GetLastError() != ERROR_SHARING_VIOLATION) return HRESULT_FROM_WIN32(GetLastError());
-        Sleep(20);
+    File lock(CreateFileW(lockPath.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (lock.get() == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        return HRESULT_FROM_WIN32(error == ERROR_SHARING_VIOLATION ? ERROR_BUSY : error);
     }
-    if (lock.get() == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(ERROR_BUSY);
 
     std::vector<Favorite> updated;
     const HRESULT read = Load(updated);
@@ -279,6 +302,11 @@ HRESULT Favorites::Update(FavoriteChange change, const Favorite& item, std::vect
             return S_FALSE;
         }
         Favorite added = item;
+        if (added.IsFolder()) {
+            added.name = std::wstring(TrimFolderName(item.name));
+            if (!IsText(added.name)) return E_INVALIDARG;
+            if (HasFolderName(updated, added.name, added.parentId)) return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+        }
         const HRESULT id = AssignId(added);
         if (FAILED(id)) return id;
         updated.push_back(std::move(added));
@@ -289,13 +317,30 @@ HRESULT Favorites::Update(FavoriteChange change, const Favorite& item, std::vect
             return existing.parentId.empty() && existing.path == item.path;
         }) : std::ranges::find(updated, item.id, &Favorite::id);
         if (found == updated.end()) {
+            if (expected) return HRESULT_FROM_WIN32(ERROR_RETRY);
             items = std::move(updated);
             return S_FALSE;
         }
+        // The user may have spent time in an edit or retry dialog. Never overwrite a newer edit.
+        if (expected && (found->id != expected->id || found->parentId != expected->parentId ||
+            (change != FavoriteChange::Move && (found->name != expected->name || found->path != expected->path)))) {
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
         switch (change) {
-        case FavoriteChange::Rename:
-            found->name = item.name;
+        case FavoriteChange::Rename: {
+            if (!found->IsFolder()) {
+                found->name = item.name;
+                break;
+            }
+            const std::wstring name(TrimFolderName(item.name));
+            if (!IsText(name)) return E_INVALIDARG;
+            // A case or whitespace change keeps the same name for duplicate detection.
+            if (!SameFolderName(found->name, name) && HasFolderName(updated, name, found->parentId, found->id)) {
+                return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+            }
+            found->name = name;
             break;
+        }
         case FavoriteChange::Remove:
             if (std::ranges::find(updated, found->id, &Favorite::parentId) != updated.end()) {
                 return HRESULT_FROM_WIN32(ERROR_DIR_NOT_EMPTY);
@@ -311,6 +356,10 @@ HRESULT Favorites::Update(FavoriteChange change, const Favorite& item, std::vect
             found->path = item.path;
             break;
         case FavoriteChange::Move: {
+            if (found->IsFolder() && found->parentId != item.parentId &&
+                HasFolderName(updated, found->name, item.parentId)) {
+                return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+            }
             if (HasAddress(updated, found->path, item.parentId, found->id)) {
                 return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
             }

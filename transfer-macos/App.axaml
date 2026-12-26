@@ -1,0 +1,84 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="LYwintabs.Transfer.Mac.App" RequestedThemeVariant="Default">
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Light">
+          <SolidColorBrush x:Key="Canvas">#F5F7FA</SolidColorBrush>
+          <SolidColorBrush x:Key="Surface">#FFFFFF</SolidColorBrush>
+          <SolidColorBrush x:Key="Line">#DEE4EC</SolidColorBrush>
+          <SolidColorBrush x:Key="Ink">#1E2530</SolidColorBrush>
+          <SolidColorBrush x:Key="Muted">#536174</SolidColorBrush>
+          <SolidColorBrush x:Key="Blue">#205ABF</SolidColorBrush>
+          <SolidColorBrush x:Key="Selection">#E1EBFC</SolidColorBrush>
+          <SolidColorBrush x:Key="Success">#187145</SolidColorBrush>
+          <SolidColorBrush x:Key="Error">#A3232C</SolidColorBrush>
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Dark">
+          <SolidColorBrush x:Key="Canvas">#202124</SolidColorBrush>
+          <SolidColorBrush x:Key="Surface">#292B2F</SolidColorBrush>
+          <SolidColorBrush x:Key="Line">#454950</SolidColorBrush>
+          <SolidColorBrush x:Key="Ink">#F0F2F6</SolidColorBrush>
+          <SolidColorBrush x:Key="Muted">#B8C1CF</SolidColorBrush>
+          <SolidColorBrush x:Key="Blue">#A9C5FF</SolidColorBrush>
+          <SolidColorBrush x:Key="Selection">#36455F</SolidColorBrush>
+          <SolidColorBrush x:Key="Success">#82D6AC</SolidColorBrush>
+          <SolidColorBrush x:Key="Error">#FFABA8</SolidColorBrush>
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+    </ResourceDictionary>
+  </Application.Resources>
+  <Application.Styles>
+    <FluentTheme />
+    <Style Selector="Window">
+      <Setter Property="Background" Value="{DynamicResource Canvas}" />
+      <Setter Property="Foreground" Value="{DynamicResource Ink}" />
+      <Setter Property="FontSize" Value="14" />
+    </Style>
+    <Style Selector="Border.panel">
+      <Setter Property="Background" Value="{DynamicResource Surface}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Line}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="10" />
+      <Setter Property="Padding" Value="16" />
+    </Style>
+    <Style Selector="TextBlock.section">
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="FontSize" Value="16" />
+    </Style>
+    <Style Selector="TextBlock.muted">
+      <Setter Property="Foreground" Value="{DynamicResource Muted}" />
+      <Setter Property="FontSize" Value="13" />
+    </Style>
+    <Style Selector="TextBlock.success">
+      <Setter Property="Foreground" Value="{DynamicResource Success}" />
+    </Style>
+    <Style Selector="TextBlock.error">
+      <Setter Property="Foreground" Value="{DynamicResource Error}" />
+    </Style>
+    <Style Selector="Button.quiet">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{DynamicResource Blue}" />
+      <Setter Property="Padding" Value="9,5" />
+      <Setter Property="MinHeight" Value="30" />
+    </Style>
+    <Style Selector="ListBox.transferList">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+    </Style>
+    <Style Selector="ListBox.transferList ListBoxItem">
+      <Setter Property="Padding" Value="8,4" />
+      <Setter Property="MinHeight" Value="43" />
+    </Style>
+    <Style Selector="ListBox.transferList ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource Selection}" />
+      <Setter Property="Foreground" Value="{DynamicResource Ink}" />
+    </Style>
+    <Style Selector="TabControl.transferTabs TabItem">
+      <Setter Property="FontSize" Value="16" />
+    </Style>
+  </Application.Styles>
+</Application>

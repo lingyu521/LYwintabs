@@ -377,6 +377,25 @@ INT_PTR CALLBACK MoveBookmarkProc(HWND dialog, UINT message, WPARAM wParam, LPAR
     }
 }
 
+HRESULT UpdateBookmark(HWND owner, const Favorites& store, FavoriteChange change, const Favorite& item,
+    std::vector<Favorite>& items, BookmarkPosition position = {})
+{
+    std::optional<Favorite> expected;
+    if (change != FavoriteChange::Add) {
+        const auto original = std::ranges::find(items, item.id, &Favorite::id);
+        if (original == items.end()) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        expected = *original;
+    }
+    for (;;) {
+        const HRESULT hr = store.Update(change, item, items, position, expected ? &*expected : nullptr);
+        if (hr != HRESULT_FROM_WIN32(ERROR_BUSY)) return hr;
+        const auto prompt = ReadUiLanguage() == UiLanguage::English ?
+            L"Another window is saving bookmarks. Retry this change?" : L"其他窗口正在保存书签。是否重试本次修改？";
+        if (MessageBoxW(owner, prompt, L"LYwintabs", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY ||
+            !IsWindow(owner)) return hr;
+    }
+}
+
 class BookmarkManager {
 public:
     BookmarkManager(HINSTANCE instance, const Favorites& store) : instance_(instance), store_(store) {}
@@ -421,8 +440,10 @@ private:
             }
             return TRUE;
         }
-        if (message == WM_NOTIFY && lParam && !rebuilding_) {
+        if ((message == WM_NOTIFY || message == WM_COMMAND) && (rebuilding_ || !IsWindowEnabled(dialog))) return FALSE;
+        if (message == WM_NOTIFY && lParam) {
             const auto& notice = *reinterpret_cast<const NMHDR*>(lParam);
+            if (drag_ && notice.code != NM_CUSTOMDRAW) return FALSE;
             if (notice.hwndFrom == tree_ && notice.code == TVN_SELCHANGEDW) {
                 currentFolder_ = SelectedFolderId(tree_, items_);
                 FillList(dialog);
@@ -457,7 +478,7 @@ private:
                 return message == WM_COMMAND;
             }
         }
-        if (message != WM_COMMAND) return FALSE;
+        if (message != WM_COMMAND || drag_) return FALSE;
 
         switch (LOWORD(wParam)) {
         case IDOK:
@@ -575,6 +596,7 @@ private:
         int row = -1;
         HTREEITEM folder = nullptr;
         BookmarkDrop drop = BookmarkDrop::Before;
+        std::wstring targetId;
     };
 
     void BeginDrag(HWND dialog, int row)
@@ -599,8 +621,10 @@ private:
 
     void UpdateDrag(POINT screen)
     {
-        const auto source = std::ranges::find(items_, drag_->sourceId, &Favorite::id);
-        if (source == items_.end()) return;
+        const auto found = std::ranges::find(items_, drag_->sourceId, &Favorite::id);
+        if (found == items_.end()) return;
+        const Favorite source = *found;
+        std::wstring targetId;
         int row = -1;
         HTREEITEM folder = nullptr;
         BookmarkDrop drop = BookmarkDrop::Before;
@@ -611,8 +635,9 @@ private:
             ScreenToClient(tree_, &hit.pt);
             TreeView_HitTest(tree_, &hit);
             if (hit.hItem && (hit.flags & TVHT_ONITEM)) {
-                const auto destination = TreeFolderId(tree_, hit.hItem, items_);
-                if (destination != source->parentId && DropIntoFolder(*source, destination)) folder = hit.hItem;
+                targetId = TreeFolderId(tree_, hit.hItem, items_);
+                if ((!targetId.empty() || hit.hItem == TreeView_GetRoot(tree_)) &&
+                    targetId != source.parentId && DropIntoFolder(source, targetId)) folder = hit.hItem;
             }
         }
         GetWindowRect(list_, &bounds);
@@ -621,20 +646,27 @@ private:
             ScreenToClient(list_, &hit.pt);
             row = ListView_SubItemHitTest(list_, &hit);
             RECT item{};
-            if (row >= 0 && ListView_GetItemRect(list_, row, &item, LVIR_BOUNDS)) {
-                const auto* target = ItemAtRow(row);
-                if (!target || target == &*source) row = -1;
-                else drop = BookmarkDropZone(target->IsFolder(), hit.pt.y - item.top, item.bottom - item.top);
-            } else {
+            const bool hitRow = row >= 0 && ListView_GetItemRect(list_, row, &item, LVIR_BOUNDS);
+            if (!hitRow) {
                 row = ListView_GetItemCount(list_) - 1;
-                if (!ListView_GetItemRect(list_, row, &item, LVIR_BOUNDS) || hit.pt.y < item.bottom ||
-                    ItemAtRow(row) == &*source) row = -1;
+                if (!ListView_GetItemRect(list_, row, &item, LVIR_BOUNDS) || hit.pt.y < item.bottom) row = -1;
                 drop = BookmarkDrop::After;
             }
+            if (row >= 0) {
+                const auto* target = ItemAtRow(row);
+                if (!target || target->id == source.id) row = -1;
+                else {
+                    targetId = target->id;
+                    if (hitRow) drop = BookmarkDropZone(target->IsFolder(), hit.pt.y - item.top, item.bottom - item.top);
+                }
+            }
         }
+        if (!drag_ || drag_->sourceId != source.id) return;
+        drag_->targetId = std::move(targetId);
         if (drag_->folder != folder) {
             drag_->folder = folder;
             TreeView_SelectDropTarget(tree_, folder);
+            if (!drag_ || drag_->sourceId != source.id) return;
         }
         if (drag_->row != row || drag_->drop != drop) {
             drag_->row = row;
@@ -649,18 +681,19 @@ private:
         if (paint.nmcd.dwDrawStage != CDDS_POSTPAINT || drag_->row < 0) return CDRF_DODEFAULT;
         RECT item{};
         RECT client{};
-        ListView_GetItemRect(list_, drag_->row, &item, LVIR_BOUNDS);
+        const auto drop = drag_->drop;
+        if (!ListView_GetItemRect(list_, drag_->row, &item, LVIR_BOUNDS)) return CDRF_DODEFAULT;
         GetClientRect(list_, &client);
         item.left = 0;
         item.right = client.right;
         const auto brush = GetSysColorBrush(COLOR_HIGHLIGHT);
-        if (drag_->drop == BookmarkDrop::Into) {
+        if (drop == BookmarkDrop::Into) {
             FrameRect(paint.nmcd.hdc, &item, brush);
             InflateRect(&item, -1, -1);
             FrameRect(paint.nmcd.hdc, &item, brush);
         } else {
             const int thickness = MulDiv(2, GetDpiForWindow(list_), 96);
-            if (drag_->drop == BookmarkDrop::Before) item.bottom = item.top + thickness;
+            if (drop == BookmarkDrop::Before) item.bottom = item.top + thickness;
             else item.top = item.bottom - thickness;
             FillRect(paint.nmcd.hdc, &item, brush);
         }
@@ -673,19 +706,14 @@ private:
         TreeView_SelectDropTarget(tree_, nullptr);
         InvalidateRect(list_, nullptr, FALSE);
         if (GetCapture() == dialog) ReleaseCapture();
-        if (!commit || (!drag->folder && drag->row < 0)) return;
+        if (!drag || !commit || (!drag->folder && drag->row < 0) || !IsWindow(dialog)) return;
         const auto source = std::ranges::find(items_, drag->sourceId, &Favorite::id);
         if (source == items_.end()) return;
         Favorite item = *source;
-        std::wstring anchorId;
-        if (drag->folder) {
-            item.parentId = TreeFolderId(tree_, drag->folder, items_);
-        } else {
-            const auto* target = ItemAtRow(drag->row);
-            if (!target) return;
-            if (drag->drop == BookmarkDrop::Into) item.parentId = target->id;
-            else anchorId = target->id;
-        }
+        // Capture release can dispatch messages. Do not resolve a saved row or tree handle again.
+        std::wstring_view anchorId;
+        if (drag->folder || drag->drop == BookmarkDrop::Into) item.parentId = drag->targetId;
+        else anchorId = drag->targetId;
         if (Save(dialog, FavoriteChange::Move, item, {anchorId, drag->drop == BookmarkDrop::After})) {
             currentFolder_ = item.parentId;
             RebuildView(dialog, item.id);
@@ -702,7 +730,8 @@ private:
 
     bool Save(HWND dialog, FavoriteChange change, const Favorite& item, BookmarkPosition position = {})
     {
-        const HRESULT hr = store_.Update(change, item, items_, position);
+        const HRESULT hr = UpdateBookmark(dialog, store_, change, item, items_, position);
+        if (hr == HRESULT_FROM_WIN32(ERROR_BUSY)) return false;
         if (hr == S_OK) {
             changed_ = true;
             return true;
@@ -720,7 +749,7 @@ private:
         } else if (hr == HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE)) {
             error = ExplorerText(L"书签文件夹的嵌套层数已达上限。");
         } else if (hr == HRESULT_FROM_WIN32(ERROR_DIRECTORY) || hr == HRESULT_FROM_WIN32(ERROR_CIRCULAR_DEPENDENCY)
-            || hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+            || hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) || hr == HRESULT_FROM_WIN32(ERROR_RETRY)
             || hr == S_FALSE) {
             error = ExplorerText(L"书签或目标文件夹已更改。请重新选择后再试。");
         }
@@ -756,10 +785,11 @@ private:
     {
         const auto* selected = SelectedItem();
         if (!selected) return;
-        Favorite item = *selected;
+        const Favorite original = *selected;
+        Favorite item = original;
         const auto change = item.IsFolder() ? FavoriteChange::Rename : FavoriteChange::Update;
         const bool saved = ShowBookmarkEdit(dialog, instance_, item);
-        if (saved && (item.name != selected->name || item.path != selected->path) && Save(dialog, change, item)) {
+        if (saved && (item.name != original.name || item.path != original.path) && Save(dialog, change, item)) {
             RebuildView(dialog, item.id);
         }
     }
@@ -780,6 +810,7 @@ private:
     {
         const auto* item = ItemAtRow(row);
         if (!item) return;
+        const auto id = item->id;
         const bool folder = item->IsFolder();
         enum : UINT { Expand = 1, EditItem };
         using Menu = std::unique_ptr<std::remove_pointer_t<HMENU>, decltype(&DestroyMenu)>;
@@ -795,6 +826,8 @@ private:
             action = TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                 GET_X_LPARAM(position), GET_Y_LPARAM(position), 0, dialog, nullptr);
         }
+        const auto* selected = SelectedItem();
+        if (!selected || selected->id != id) return;
         if (action == Expand) Activate(dialog);
         else if (action == EditItem) Edit(dialog);
     }
@@ -875,7 +908,8 @@ bool ShowBookmarkAdd(HWND owner, HINSTANCE instance, const Favorites& store, Fav
         if (SUCCEEDED(apartment.hr) && SUCCEEDED(store.Load(items))) {
             bookmark.id.clear();
             if (!EditBookmark(owner, instance, bookmark, &items)) return false;
-            const HRESULT hr = store.Update(FavoriteChange::Add, bookmark, items);
+            const HRESULT hr = UpdateBookmark(owner, store, FavoriteChange::Add, bookmark, items);
+            if (hr == HRESULT_FROM_WIN32(ERROR_BUSY)) return false;
             if (hr == S_OK) return true;
             if (hr == S_FALSE) {
                 MessageBoxW(owner, ExplorerText(L"这个地址已经收藏到所选的书签文件夹。"), L"LYwintabs", MB_ICONINFORMATION);

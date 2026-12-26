@@ -16,6 +16,12 @@ internal sealed class TransferPanel : Form
     private static readonly uint activateMessage = RegisterWindowMessage("LYwintabs.Transfer.Activate");
     private readonly LanNode node;
     private readonly DeviceNickname nicknameStore;
+    private readonly ReceiveDirectoryPreference preference;
+    private bool invalidDestination;
+    private bool savingDestination;
+    private int locationCheck;
+    private long? displayedNetworkRevision;
+    private IReadOnlyList<string> networkAddresses = [];
     private readonly EventWaitHandle showRequest;
     private readonly EventWaitHandle closeRequest;
     private readonly System.Windows.Forms.Timer refresh = new() { Interval = 250 };
@@ -49,6 +55,9 @@ internal sealed class TransferPanel : Form
     private readonly TransferList historyList = new("传输记录列表", twoLines: true) { Name = "HistoryList" };
     private readonly TransferAction receivedHistory = Action("已接收");
     private readonly TransferAction sentHistory = Action("已发送");
+    private readonly TransferAction olderHistory = Action("更早");
+    private readonly TransferAction newerHistory = Action("更新");
+    private readonly TransferAction clearHistory = Action("清空记录");
     private readonly TransferAction showHistoryFile = Action("在资源管理器中定位", TransferGlyph.Folder);
     private readonly TextBox historyPath = new() { AccessibleName = "文件位置", Name = "HistoryPath", ReadOnly = true, Dock = DockStyle.Fill };
     private readonly Label historyEmpty = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
@@ -105,7 +114,9 @@ internal sealed class TransferPanel : Form
     private bool exitRequested;
     private int incomingUpdateQueued;
     private TransferStatus? loggedFailure;
-    private CompletedTransferFile[] historyItems = [];
+    private TransferHistory.Page historyPageData = new(default, [], null, false);
+    private readonly Stack<TransferHistory.Cursor?> newerPages = new();
+    private TransferHistory.Cursor? historyCursor;
     private int historyRevision;
     private int displayedHistoryRevision = -1;
     private bool historyLoading;
@@ -115,7 +126,8 @@ internal sealed class TransferPanel : Form
     internal event Action? InterfaceLanguageChanged;
 
     public TransferPanel(LanNode node, DeviceNickname nicknameStore, EventWaitHandle showRequest, EventWaitHandle closeRequest,
-        TransferColors? appearance = null, TransferHistory? history = null)
+        TransferColors? appearance = null, TransferHistory? history = null,
+        ReceiveDirectoryPreference? preference = null, bool invalidDestination = false)
     {
         this.node = node;
         this.nicknameStore = nicknameStore;
@@ -124,8 +136,11 @@ internal sealed class TransferPanel : Form
         SuspendLayout();
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        this.history = history ?? new TransferHistory(Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LYwintabs", "Transfer"));
+        string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "LYwintabs", "Transfer");
+        this.history = history ?? new TransferHistory(data);
+        this.preference = preference ?? new ReceiveDirectoryPreference(data);
+        this.invalidDestination = invalidDestination;
         colors = appearance ?? TransferColors.FromWindows();
         Text = "局域网互传 · LYwintabs";
         Font = bodyFont;
@@ -205,8 +220,8 @@ internal sealed class TransferPanel : Form
         sendLayout.RowStyles[6] = new RowStyle(SizeType.Percent, 100);
         sendPage.Controls.Add(sendLayout);
 
-        var historyLayout = Stack(0, Heading("传输记录"), Row(receivedHistory, sentHistory),
-            Card(historyList, hint: historyEmpty), historyPath, AlignActions(null, showHistoryFile), historyNotice);
+        var historyLayout = Stack(0, Heading("传输记录"), Row(receivedHistory, sentHistory, clearHistory),
+            Card(historyList, hint: historyEmpty), historyPath, Row(newerHistory, olderHistory, showHistoryFile), historyNotice);
         historyLayout.RowStyles[2] = new RowStyle(SizeType.Percent, 100);
         historyPage.Controls.Add(historyLayout);
         historyPath.Margin = new Padding(0, 0, 0, 4);
@@ -263,8 +278,11 @@ internal sealed class TransferPanel : Form
             await RefreshHistoryAsync(force: true);
         };
         settingsNav.Click += (_, _) => ShowPage(settingsPage);
-        receivedHistory.Click += (_, _) => SelectHistory(false);
-        sentHistory.Click += (_, _) => SelectHistory(true);
+        receivedHistory.Click += async (_, _) => await RefreshHistoryAsync(force: true, sent: false);
+        sentHistory.Click += async (_, _) => await RefreshHistoryAsync(force: true, sent: true);
+        olderHistory.Click += async (_, _) => await RefreshHistoryAsync(move: HistoryMove.Older);
+        newerHistory.Click += async (_, _) => await RefreshHistoryAsync(move: HistoryMove.Newer);
+        clearHistory.Click += async (_, _) => await ClearHistoryAsync();
         historyList.SelectedIndexChanged += (_, _) => UpdateHistorySelection();
         showHistoryFile.Click += async (_, _) => await RevealHistoryFileAsync();
         historyList.MouseDoubleClick += async (_, e) =>
@@ -360,12 +378,22 @@ internal sealed class TransferPanel : Form
             sending = true;
             try
             {
-                bool batchCompleted = false;
-                await RunAsync(async () =>
+                BatchSendResult? result = null;
+                await RunAsync(async () => { result = await node.SendWithResultAsync(item.Peer, paths); });
+                if (IsDisposed || result is null) return;
+                if (result.AllSent) files.Items.Clear();
+                else if (result.RemainingPaths is { } remaining)
                 {
-                    batchCompleted = await node.SendBatchAsync(item.Peer, paths);
-                });
-                if (batchCompleted && !IsDisposed) files.Items.Clear();
+                    // The core has expanded directories. Keep even temporarily
+                    // unavailable files and never expand an original folder again.
+                    files.BeginUpdate();
+                    try
+                    {
+                        files.Items.Clear();
+                        foreach (string path in remaining) files.Items.Add(new SendItem(path, false));
+                    }
+                    finally { files.EndUpdate(); }
+                }
             }
             finally
             {
@@ -381,18 +409,39 @@ internal sealed class TransferPanel : Form
             node.SetReceivingPaused(node.Status.Phase != TransferPhase.Paused);
             UpdateControls();
         };
-        chooseDestination.Click += (_, _) =>
+        chooseDestination.Click += async (_, _) =>
         {
+            locationCheck++;
             var selected = PickReceiveDirectory(this);
-            if (selected is not null)
+            if (selected is null || shuttingDown || IsDisposed) return;
+            savingDestination = true;
+            locationCheck++;
+            UpdateActions();
+            bool persisted = false;
+            try
             {
-                try
+                await Task.Run(() =>
                 {
-                    node.UpdateReceiveDirectory(selected);
-                    incomingPrompt?.SetReceiveDirectory(node.ReceiveDirectory);
+                    string saved = this.preference.Save(selected);
+                    persisted = true;
+                    node.UpdateReceiveDirectory(saved);
+                });
+                invalidDestination = false;
+                notice = null;
+            }
+            catch (Exception ex) when (ReceiveDirectoryPreference.IsLocationError(ex))
+            {
+                if (persisted) invalidDestination = true;
+                notice = persisted ? "接收位置不可用，请重新选择或使用另存为。" : "未能保存接收位置，请重新选择。";
+            }
+            finally
+            {
+                savingDestination = false;
+                if (!IsDisposed && !shuttingDown)
+                {
+                    if (incomingPrompt is { IsReceiving: false } prompt) prompt.SetReceiveDirectory(DestinationLabel);
+                    UpdateControls();
                 }
-                catch (Exception ex) { notice = ex.Message; }
-                UpdateControls();
             }
         };
         openSaved.Click += (_, _) =>
@@ -405,7 +454,10 @@ internal sealed class TransferPanel : Form
         ResumeLayout(performLayout: true);
     }
 
-    private bool IsBusy => starting || sending || node.IsBusy;
+    private bool IsBusy => starting || sending || savingDestination || node.IsBusy;
+    // Both the settings label and the incoming prompt use mnemonic-enabled labels.
+    private string DestinationLabel => invalidDestination ? Translate("请重新选择接收位置") : LabelPath(node.ReceiveDirectory);
+    private static string LabelPath(string path) => path.Replace("&", "&&");
 
     internal async Task StartListeningAsync()
     {
@@ -461,6 +513,7 @@ internal sealed class TransferPanel : Form
         UpdateNavigationDescriptions();
         if (node.PendingIncoming is { } pending) SetIncomingTitle(pending);
         incomingPrompt?.RefreshLanguage();
+        if (incomingPrompt is { IsReceiving: false } prompt) prompt.SetReceiveDirectory(DestinationLabel);
         InterfaceLanguageChanged?.Invoke();
     }
 
@@ -523,18 +576,37 @@ internal sealed class TransferPanel : Form
         finally { Interlocked.Increment(ref historyRevision); }
     }
 
-    private async Task RefreshHistoryAsync(bool force = false)
+    private enum HistoryMove { Latest, Older, Newer }
+
+    private async Task RefreshHistoryAsync(bool force = false, bool? sent = null, HistoryMove move = HistoryMove.Latest)
     {
         int revision = Volatile.Read(ref historyRevision);
-        if (historyLoading || (!force && displayedHistoryRevision == revision)) return;
+        if (historyLoading || shuttingDown) return;
+        // Don't move the reader back to the first page when a transfer finishes.
+        if (!force && move == HistoryMove.Latest &&
+            (historyCursor is not null || displayedHistoryRevision == revision)) return;
+        var cursor = move switch
+        {
+            HistoryMove.Older => historyPageData.Older,
+            HistoryMove.Newer => newerPages.Peek(),
+            _ => null
+        };
+        bool direction = sent ?? showingSentHistory;
         historyLoading = true;
+        UpdateHistoryButtons();
         try
         {
-            var records = await Task.Run(history.Read);
+            var page = await Task.Run(() => history.ReadPage(direction, cursor));
             if (IsDisposed) return;
-            historyItems = records;
+            if (move == HistoryMove.Older) newerPages.Push(historyCursor);
+            else if (move == HistoryMove.Newer) newerPages.Pop();
+            else newerPages.Clear();
+            historyCursor = cursor;
+            showingSentHistory = direction;
+            historyPageData = page;
             RenderHistory();
-            historyNotice.Text = historyWriteFailed ? Translate("部分传输记录未能保存。") : "";
+            historyNotice.Text = historyWriteFailed ? Translate("部分传输记录未能保存。") :
+                page.Damaged ? Translate("本页有不完整的记录，已保留原始数据。") : "";
         }
         catch (Exception ex) when (TransferHistory.IsStorageError(ex))
         {
@@ -544,15 +616,52 @@ internal sealed class TransferPanel : Form
         {
             displayedHistoryRevision = revision;
             historyLoading = false;
+            if (!IsDisposed) UpdateHistoryButtons();
         }
     }
 
-    private void SelectHistory(bool sent)
+    private async Task ClearHistoryAsync()
     {
-        if (showingSentHistory == sent) return;
-        showingSentHistory = sent;
-        historyNotice.Text = historyWriteFailed ? Translate("部分传输记录未能保存。") : "";
-        RenderHistory();
+        if (historyLoading || historyPageData.Source.Length == 0) return;
+        var expected = historyPageData.Source;
+        historyLoading = true;
+        UpdateHistoryButtons();
+        bool cleared;
+        try
+        {
+            if (MessageBox.Show(this, Translate("清空所有发送和接收记录？此操作无法撤销，不会删除实际文件。"),
+                Translate("清空记录"), MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            cleared = await Task.Run(() => history.ClearIfUnchanged(expected));
+        }
+        catch (Exception ex) when (TransferHistory.IsStorageError(ex))
+        {
+            if (!IsDisposed) historyNotice.Text = Translate("无法清空传输记录。");
+            return;
+        }
+        finally
+        {
+            historyLoading = false;
+            if (!IsDisposed) UpdateHistoryButtons();
+        }
+        if (IsDisposed) return;
+        if (cleared)
+        {
+            historyPageData = new(default, [], null, false);
+            historyCursor = null;
+            newerPages.Clear();
+            RenderHistory();
+        }
+        await RefreshHistoryAsync(force: true);
+        if (!IsDisposed && !cleared) historyNotice.Text = Translate("传输记录已变化，未清空。请重新确认。");
+    }
+
+    private void UpdateHistoryButtons()
+    {
+        receivedHistory.Enabled = sentHistory.Enabled = !historyLoading;
+        newerHistory.Enabled = !historyLoading && newerPages.Count > 0;
+        olderHistory.Enabled = !historyLoading && historyPageData.Older is not null;
+        clearHistory.Enabled = !historyLoading && historyPageData.Source.Length > 0;
     }
 
     private void RenderHistory()
@@ -562,7 +671,7 @@ internal sealed class TransferPanel : Form
         try
         {
             historyList.Items.Clear();
-            historyList.Items.AddRange(historyItems.Where(entry => entry.Sent == showingSentHistory).ToArray());
+            historyList.Items.AddRange(historyPageData.Items);
             if (selection is not null && historyList.Items.Contains(selection)) historyList.SelectedItem = selection;
             else if (historyList.Items.Count != 0) historyList.SelectedIndex = 0;
         }
@@ -570,12 +679,14 @@ internal sealed class TransferPanel : Form
         receivedHistory.Active = !showingSentHistory;
         sentHistory.Active = showingSentHistory;
         RenderHistoryHint();
+        UpdateHistoryButtons();
         UpdateHistorySelection();
     }
 
     private void RenderHistoryHint()
     {
-        historyEmpty.Text = Translate(showingSentHistory ? "暂无已发送文件" : "暂无已接收文件");
+        historyEmpty.Text = Translate(historyCursor is not null || historyPageData.Older is not null
+            ? "本页没有此类记录" : showingSentHistory ? "暂无已发送文件" : "暂无已接收文件");
         historyEmpty.Visible = historyList.Items.Count == 0;
         receivedHistory.AccessibleDescription = receivedHistory.Active ? Translate("当前列表") : "";
         sentHistory.AccessibleDescription = sentHistory.Active ? Translate("当前列表") : "";
@@ -777,19 +888,48 @@ internal sealed class TransferPanel : Form
 
     private void Decide(bool approved) => Decide(approved, offerId);
 
-    private void Decide(bool approved, string? requestId, string? receiveDirectory = null)
+    private async void Decide(bool approved, string? requestId, string? receiveDirectory = null)
     {
-        if (requestId is null || requestId != offerId || requestId == decision || node.PendingIncoming?.RequestId != requestId) return;
-        decision = offerId;
+        if (requestId is null || !Pending()) return;
+        bool Pending() => !IsDisposed && !shuttingDown && requestId == offerId && requestId != decision &&
+            node.PendingIncoming?.RequestId == requestId;
+
+        int check = ++locationCheck;
         notice = null;
         if (approved)
         {
-            string directory = receiveDirectory ?? node.ReceiveDirectory;
-            incomingPrompt?.BeginReceiving(directory);
+            if (savingDestination && receiveDirectory is null)
+            {
+                notice = "正在保存接收位置，请稍后再接收。";
+                MessageBox.Show((IWin32Window?)incomingPrompt ?? this, Translate(notice), Translate("接收位置"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string? selected = receiveDirectory ?? (invalidDestination ? null : node.ReceiveDirectory);
+            string directory;
+            try
+            {
+                // Disconnected drives can take a long time to answer. A later
+                // Save As, rejection or timeout must invalidate this approval.
+                directory = await Task.Run(() => ReceiveDirectoryPreference.RequireAvailable(selected))
+                    .WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (Exception ex) when (ReceiveDirectoryPreference.IsLocationError(ex) || ex is TimeoutException)
+            {
+                if (check != locationCheck || !Pending()) return;
+                notice = "接收位置不可用，请重新选择或使用另存为。";
+                MessageBox.Show((IWin32Window?)incomingPrompt ?? this, Translate(notice), Translate("无法使用此接收位置"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (check != locationCheck || !Pending()) return;
+            decision = requestId;
+            incomingPrompt?.BeginReceiving(LabelPath(directory));
             node.AcceptIncoming(requestId, directory);
         }
         else
         {
+            decision = requestId;
             node.RejectIncoming(requestId);
             DismissIncomingPrompt();
         }
@@ -805,7 +945,7 @@ internal sealed class TransferPanel : Form
 
     private void ShowIncomingPrompt(IncomingTransfer request)
     {
-        var prompt = new IncomingPrompt(request, node.ReceiveDirectory, FormatBytes(request.TotalBytes), colors, bodyFont);
+        var prompt = new IncomingPrompt(request, DestinationLabel, FormatBytes(request.TotalBytes), colors, bodyFont);
         incomingPrompt = prompt;
         prompt.Answer += approved => Decide(approved, request.RequestId);
         prompt.PauseRequested += paused =>
@@ -816,18 +956,10 @@ internal sealed class TransferPanel : Form
         prompt.StopRequested += async () => await RunAsync(() => node.StopReceivingAsync(request.RequestId));
         prompt.SaveAsRequested += () =>
         {
+            locationCheck++;
             var selected = PickReceiveDirectory(prompt);
             if (selected is null || prompt.IsDisposed) return;
-            try
-            {
-                TransferSafety.EnsureNoReparsePoints(selected);
-                Decide(true, request.RequestId, selected);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-            {
-                MessageBox.Show(prompt, Translate(ex.Message), Translate("无法使用此接收位置"),
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+            Decide(true, request.RequestId, selected);
         };
         prompt.FormClosed += (_, _) =>
         {
@@ -843,7 +975,7 @@ internal sealed class TransferPanel : Form
         using var dialog = new FolderBrowserDialog
         {
             Description = Translate("选择接收文件的保存位置"), UseDescriptionForTitle = true,
-            InitialDirectory = node.ReceiveDirectory, ShowNewFolderButton = true
+            ShowNewFolderButton = true
         };
         return dialog.ShowDialog(owner) == DialogResult.OK ? dialog.SelectedPath : null;
     }
@@ -945,20 +1077,30 @@ internal sealed class TransferPanel : Form
         UpdateIncoming();
         UpdateReceivePopup();
         if (IsDisposed || shuttingDown || !Visible) return;
-        if (node.IsListening && listening.Tag is null)
+        long revision = node.NetworkRevision;
+        if (node.IsListening && (listening.Tag is null || displayedNetworkRevision != revision))
         {
+            if (displayedNetworkRevision != revision)
+            {
+                networkAddresses = node.GetLocalIPv4Addresses();
+                displayedNetworkRevision = revision;
+            }
             listening.Text = Translate("等待接收");
-            network.Text = $"{string.Join(" / ", node.GetLocalIPv4Addresses().DefaultIfEmpty(Translate("暂无")))}  ·  {Translate("端口")} {node.Port}";
+            network.Text = $"{string.Join(" / ", networkAddresses.DefaultIfEmpty(Translate("暂无")))}  ·  {Translate("端口")} {node.Port}";
             listening.Tag = true;
         }
         else if (!node.IsListening)
+        {
+            listening.Tag = null;
+            network.Text = "";
             listening.Text = Translate(starting ? "正在启用局域网互传…" : "局域网互传未启动");
+        }
 
         if (sendPage.Visible) RefreshDeviceList();
         var info = node.Status;
         advertisedName.Text = node.Alias;
         lastSavedDirectory = info.SavedDirectory ?? lastSavedDirectory;
-        destination.Text = node.ReceiveDirectory;
+        destination.Text = DestinationLabel;
         string filesToSend = Translate("待发送文件");
         fileCount.Text = files.Items.Count == 0 ? filesToSend : $"{filesToSend} · {files.Items.Count}";
         files.Visible = remove.Visible = files.Items.Count != 0;
@@ -972,6 +1114,10 @@ internal sealed class TransferPanel : Form
         {
             TransferPhase.Transferring => $"{message}  {info.CompletedFiles}/{info.FileCount}  " +
                 $"{FormatBytes(info.BytesTransferred)} / {FormatBytes(info.TotalBytes)}  {FormatBytes((long)info.BytesPerSecond)}/s",
+            TransferPhase.PartiallyCompleted => $"{Translate("已确认")} {info.CompletedFiles}/{info.FileCount}  " +
+                Translate("其余文件保留在队列中。"),
+            TransferPhase.Failed or TransferPhase.Cancelled when info.Direction == "send" && info.CompletedFiles > 0 =>
+                $"{info.CompletedFiles}/{info.FileCount}  {message}",
             TransferPhase.Paused => $"{message}  {FormatBytes(info.BytesTransferred)} / {FormatBytes(info.TotalBytes)}",
             TransferPhase.Idle => Translate(node.LastError ?? ""),
             _ => message
@@ -991,7 +1137,8 @@ internal sealed class TransferPanel : Form
         remove.Enabled = !busy && files.SelectedIndex >= 0;
         send.Enabled = !busy && node.IsListening && devices.SelectedIndex >= 0 && files.Items.Count != 0;
         accept.Enabled = reject.Enabled = offerId is not null && decision != offerId && !shuttingDown;
-        chooseDestination.Enabled = !busy || accept.Enabled;
+        accept.Enabled &= !savingDestination;
+        chooseDestination.Enabled = !savingDestination && (!busy || accept.Enabled);
         cancel.Visible = cancel.Enabled = node.IsBusy && offerId is null && !shuttingDown;
         var current = node.Status;
         bool receiving = current.Direction == "receive" && current.Phase is TransferPhase.Transferring or TransferPhase.Paused;

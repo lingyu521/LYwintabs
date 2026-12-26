@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.AspNetCore.Http;
@@ -26,6 +27,7 @@ public sealed partial class LanNode
         public TaskCompletionSource<IncomingDecision> Decision { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public HashSet<string> Active { get; } = [];
         public HashSet<string> Completed { get; } = [];
+        public List<(string Path, DateTime Created)> CreatedDirectories { get; } = [];
         public string? Directory { get; set; }
         public string DestinationRoot { get; init; } = "";
         public bool AppendSha256 { get; init; }
@@ -101,7 +103,7 @@ public sealed partial class LanNode
             var file = pair.Value;
             if (file is null || string.IsNullOrWhiteSpace(pair.Key) || pair.Key.Length > 200 || file.Id != pair.Key
                 || file.Size < 0 || file.Size > TransferSafety.MaximumFileBytes
-                || file.Sha256 is not null && !TransferSafety.ValidFingerprint(file.Sha256))
+                || (!body.AppendSha256 || file.Sha256 is not null) && !TransferSafety.ValidFingerprint(file.Sha256))
             { context.Response.StatusCode = 400; return; }
             string name = TransferSafety.SafeRelativePath(file.FileName);
             if (!names.Add(name)) { context.Response.StatusCode = 400; return; }
@@ -160,8 +162,7 @@ public sealed partial class LanNode
                 TransferSafety.EnsureNoReparsePoints(root);
                 System.IO.Directory.CreateDirectory(root);
                 TransferSafety.EnsureNoReparsePoints(root);
-                if (System.IO.Directory.Exists(sessionDirectory) || File.Exists(sessionDirectory)) throw new IOException("接收目录已存在，请重试。");
-                System.IO.Directory.CreateDirectory(sessionDirectory);
+                CreateBatchDirectory(session, sessionDirectory);
                 session.Directory = sessionDirectory;
                 TransferSafety.EnsureNoReparsePoints(sessionDirectory);
                 _pendingIncoming = null;
@@ -180,7 +181,7 @@ public sealed partial class LanNode
             FinishIncoming(session, TransferPhase.Failed, "无法创建接收目录：" + ex.Message);
             if (!context.Response.HasStarted) context.Response.StatusCode = 500;
         }
-        finally { RemoveEmptySessionDirectory(session); }
+        finally { RemoveEmptyBatchDirectories(session); }
     }
 
     private static void CheckDiskSpace(string root, long required)
@@ -224,16 +225,31 @@ public sealed partial class LanNode
             if (context.Features.Get<IHttpMinRequestBodyDataRateFeature>() is { } rate) rate.MinDataRate = null;
             string destination = TransferSafety.ContainedPath(session.Directory, file.FileName);
             TransferSafety.EnsureNoReparsePoints(destination);
-            System.IO.Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            string parent = Path.GetDirectoryName(destination)!;
+            lock (_gate)
+            {
+                session.Token.ThrowIfCancellationRequested();
+                string current = session.Directory;
+                if (parent != current)
+                {
+                    foreach (string part in Path.GetRelativePath(current, parent).Split(Path.DirectorySeparatorChar))
+                    {
+                        current = Path.Combine(current, part);
+                        TransferSafety.EnsureNoReparsePoints(current);
+                        if (!Directory.Exists(current)) CreateBatchDirectory(session, current);
+                    }
+                }
+            }
             TransferSafety.EnsureNoReparsePoints(destination);
-            temporaryPath = Path.Combine(Path.GetDirectoryName(destination)!, ".lyisland-" + Guid.NewGuid().ToString("N") + ".partial");
+            string partial = Path.Combine(parent, ".lyisland-" + Guid.NewGuid().ToString("N") + ".partial");
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, session.Token);
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             long fileBytes = 0;
             byte[]? expectedHash = null;
-            await using (var output = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+            await using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                 TransferBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
+                temporaryPath = partial;
                 byte[] buffer = ArrayPool<byte>.Shared.Rent(TransferBufferSize);
                 try
                 {
@@ -276,7 +292,8 @@ public sealed partial class LanNode
                 await output.FlushAsync(linked.Token);
             }
             byte[] digest = hash.GetHashAndReset();
-            if ((expectedHash is not null && !CryptographicOperations.FixedTimeEquals(digest, expectedHash)) ||
+            if ((expectedHash is null && file.Sha256 is null) ||
+                (expectedHash is not null && !CryptographicOperations.FixedTimeEquals(digest, expectedHash)) ||
                 (file.Sha256 is not null && !Convert.ToHexString(digest).Equals(file.Sha256, StringComparison.OrdinalIgnoreCase)))
             {
                 FinishIncoming(session, TransferPhase.Failed, "文件校验失败，未保存损坏文件。");
@@ -312,7 +329,6 @@ public sealed partial class LanNode
         }
         finally
         {
-            lock (_gate) session.Active.Remove(fileId);
             if (temporaryPath is not null)
             {
                 try
@@ -323,7 +339,8 @@ public sealed partial class LanNode
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             }
-            RemoveEmptySessionDirectory(session);
+            lock (_gate) session.Active.Remove(fileId);
+            RemoveEmptyBatchDirectories(session);
         }
     }
 
@@ -370,23 +387,50 @@ public sealed partial class LanNode
             session.Decision.TrySetResult(new(false));
             session.Cancellation.Cancel();
             session.Cancellation.Dispose();
+            if (phase == TransferPhase.Completed) session.CreatedDirectories.Clear();
             SetStatus(new("receive", phase, session.SenderAlias, fileName, Interlocked.Read(ref session.ReceivedBytes),
                 session.TotalBytes, session.Files.Count, session.Completed.Count, message, session.Directory));
         }
-        RemoveEmptySessionDirectory(session);
+        RemoveEmptyBatchDirectories(session);
     }
 
-    private void RemoveEmptySessionDirectory(IncomingSession session)
+    // Directory.CreateDirectory succeeds for pre-existing paths as well. Claim only
+    // a single new component, so a concurrent creator never loses its directory.
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool CreateDirectoryW(string path, IntPtr securityAttributes);
+
+    [DllImport("libc", EntryPoint = "mkdir", SetLastError = true)]
+    private static extern int MakeDirectory([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
+
+    private static void CreateBatchDirectory(IncomingSession session, string path)
     {
+        bool created = OperatingSystem.IsWindows()
+            ? CreateDirectoryW(path, IntPtr.Zero)
+            : MakeDirectory(path, 0x1FF) == 0; // 0777 subject to the current umask.
+        if (!created) throw new IOException("无法新建接收目录。", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+        TransferSafety.EnsureNoReparsePoints(path);
+        session.CreatedDirectories.Add((path, Directory.GetCreationTimeUtc(path)));
+    }
+
+    private void RemoveEmptyBatchDirectories(IncomingSession session)
+    {
+        (string Path, DateTime Created)[] directories;
         lock (_gate)
         {
-            if (ReferenceEquals(_incoming, session) || session.Active.Count != 0 || session.Directory is null) return;
+            if (ReferenceEquals(_incoming, session) || session.Active.Count != 0) return;
+            if (session.CreatedDirectories.Count == 0) return;
+            // Claim cleanup once. The final upload has already closed and removed its partial file.
+            directories = session.CreatedDirectories.ToArray();
+            session.CreatedDirectories.Clear();
+        }
+        for (int i = directories.Length - 1; i >= 0; --i)
+        {
+            var (path, created) = directories[i];
             try
             {
-                // Delete only the empty generated batch folder; never the chosen root
-                // or completed files, and never follow a user-created reparse point.
-                TransferSafety.EnsureNoReparsePoints(session.Directory);
-                System.IO.Directory.Delete(session.Directory, recursive: false);
+                TransferSafety.EnsureNoReparsePoints(path);
+                if (Directory.GetCreationTimeUtc(path) == created)
+                    Directory.Delete(path, recursive: false);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }

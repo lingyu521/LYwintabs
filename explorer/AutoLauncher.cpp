@@ -17,6 +17,16 @@
 
 namespace {
 
+constexpr int WatcherStoppedForUpgrade = 0x20000001; // Also checked by Setup.
+
+bool PrivateUpgradePending()
+{
+    DWORD pending = 0;
+    DWORD size = sizeof(pending);
+    return RegGetValueW(HKEY_CURRENT_USER, ExplorerRegistrationKey().c_str(), L"UninstallPending",
+        RRF_RT_REG_DWORD, nullptr, &pending, &size) == ERROR_SUCCESS && pending == 2;
+}
+
 using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
 using Module = std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)>;
 using Hook = std::unique_ptr<std::remove_pointer_t<HHOOK>, decltype(&UnhookWindowsHookEx)>;
@@ -79,10 +89,10 @@ std::wstring PluginPath()
     return CodeBeside(ModuleImagePath(nullptr), L"LYwintabs.Explorer.dll");
 }
 
-std::wstring CurrentUserSid()
+std::wstring ProcessUserSid(HANDLE process) noexcept try
 {
     HANDLE rawToken = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) return {};
+    if (!OpenProcessToken(process, TOKEN_QUERY, &rawToken)) return {};
     const Handle token(rawToken, CloseHandle);
     DWORD bytes = 0;
     GetTokenInformation(token.get(), TokenUser, nullptr, 0, &bytes);
@@ -93,14 +103,18 @@ std::wstring CurrentUserSid()
     if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &text)) return {};
     const std::unique_ptr<wchar_t, decltype(&LocalFree)> sid(text, LocalFree);
     return sid.get();
+} catch (...) {
+    return {};
 }
 
-bool IsNativeExplorer(const WindowIdentity& identity, const std::wstring& expectedPath)
+bool IsNativeExplorer(const WindowIdentity& identity, const std::wstring& expectedPath,
+    const std::wstring* expectedSid = nullptr)
 {
     const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, identity.process), CloseHandle);
     wchar_t path[1024]{};
     DWORD length = ARRAYSIZE(path);
-    return process && QueryFullProcessImageNameW(process.get(), PROCESS_NAME_NATIVE, path, &length) &&
+    return process && (!expectedSid || ProcessUserSid(process.get()) == *expectedSid) &&
+        QueryFullProcessImageNameW(process.get(), PROCESS_NAME_NATIVE, path, &length) &&
         CompareStringOrdinal(path, static_cast<int>(length), expectedPath.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 
@@ -247,28 +261,35 @@ bool DetachBar(HWND root, UINT message)
 struct DetachRequest {
     const std::wstring& path;
     UINT message;
+    const std::wstring* upgradeSid;
     bool complete = true;
 
     static BOOL CALLBACK Visit(HWND root, LPARAM context) noexcept
     {
         auto& request = *reinterpret_cast<DetachRequest*>(context);
-        if (!GetPropW(root, BarProperty) || !IsExplorerFrameWindow(root)) return TRUE;
+        if (!IsExplorerFrameWindow(root)) return TRUE;
+        if (request.upgradeSid && GetPropW(root, L"LYwintabs.FavoritesBar.Attaching")) {
+            request.complete = false;
+            return TRUE;
+        }
+        if (!GetPropW(root, BarProperty)) return TRUE;
         WindowIdentity owner{root, 0, 0};
         owner.thread = GetWindowThreadProcessId(root, &owner.process);
-        if (owner.thread && IsNativeExplorer(owner, request.path) && IsSameWindow(owner) &&
-            !DetachBar(root, request.message)) request.complete = false;
+        if (!owner.thread || !IsNativeExplorer(owner, request.path, request.upgradeSid) || !IsSameWindow(owner)) {
+            if (request.upgradeSid) request.complete = false;
+        } else if (!DetachBar(root, request.message)) request.complete = false;
         return TRUE;
     }
 };
 
-int DetachExplorerWindows(const std::wstring& path)
+int DetachExplorerWindows(const std::wstring& path, const std::wstring* upgradeSid = nullptr)
 {
     const UINT message = RegisterWindowMessageW(DetachMessageName);
     if (!message) return GetLastError();
     const auto nativePath = NativeImagePath(path);
     if (nativePath.empty()) return ERROR_PATH_NOT_FOUND;
-    DetachRequest request{nativePath, message};
-    if (!EnumWindows(DetachRequest::Visit, reinterpret_cast<LPARAM>(&request))) return GetLastError();
+    DetachRequest request{nativePath, message, upgradeSid};
+    if (!EnumWindows(DetachRequest::Visit, reinterpret_cast<LPARAM>(&request))) return ERROR_BUSY;
     return request.complete ? ERROR_SUCCESS : ERROR_BUSY;
 }
 
@@ -288,9 +309,10 @@ int RunLauncher(std::wstring_view option)
     const bool sharedStartup = option == L"--machine-start";
     const bool sharedOpen = option == L"--machine-open";
     const bool open = sharedOpen || option == L"--open";
-    if (!option.empty() && !open && !sharedStartup && option != L"--stop" && option != L"--detach")
+    const bool handoff = option == L"--handoff";
+    if (!option.empty() && !open && !sharedStartup && !handoff && option != L"--stop" && option != L"--detach")
         return ERROR_INVALID_PARAMETER;
-    const std::wstring sid = CurrentUserSid();
+    const std::wstring sid = ProcessUserSid(GetCurrentProcess());
     if (sid.empty()) return ERROR_ACCESS_DENIED;
     const std::wstring namespaceName = L"Local\\LYwintabs.Launcher." + sid;
     const std::wstring activeName = namespaceName + L".Active";
@@ -302,6 +324,19 @@ int RunLauncher(std::wstring_view option)
     const auto pluginPath = PluginPath();
     if (pluginPath.empty()) return ERROR_PATH_NOT_FOUND;
     const auto registeredShared = RegisteredExplorerPlugin(HKEY_LOCAL_MACHINE);
+    if (handoff) {
+        // The installer holds the per-user attach barrier. Keep the watcher alive
+        // until every bar agrees to detach, so a busy window can be retried.
+        if (!registeredShared.empty() || !HasPrivateExplorerInstall() ||
+                !PrivateUpgradePending()) return ERROR_ACCESS_DENIED;
+        const int detached = DetachExplorerWindows(explorerPath, &sid);
+        if (detached != ERROR_SUCCESS) return detached;
+        const Handle running(OpenMutexW(SYNCHRONIZE, FALSE, activeName.c_str()), CloseHandle);
+        if (!running) return GetLastError() == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : GetLastError();
+        const int stopped = StopLauncher(activeName, stopName);
+        // Private success code tells Setup which watcher to resume on rollback.
+        return stopped == ERROR_SUCCESS ? WatcherStoppedForUpgrade : stopped;
+    }
     const bool shared = SameInstallPath(pluginPath, registeredShared);
     if (sharedOpen || sharedStartup || (shared && option != L"--detach")) {
         HANDLE rawToken = nullptr;
@@ -329,6 +364,11 @@ int RunLauncher(std::wstring_view option)
             }
         }
         return result;
+    }
+    if (!shared) {
+        const auto registered = RegisteredExplorerPlugin(HKEY_CURRENT_USER);
+        if (PrivateUpgradePending() ||
+                (!registered.empty() && !SameInstallPath(pluginPath, registered))) return ERROR_INSTALL_NOTUSED;
     }
     SetLastError(ERROR_SUCCESS);
     Handle active(CreateMutexW(nullptr, TRUE, activeName.c_str()), CloseHandle);
@@ -388,7 +428,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
 {
     try {
         const int result = RunLauncher(commandLine);
-        if (result && result != ERROR_INVALID_PARAMETER && result != ERROR_BUSY)
+        if (result && result != WatcherStoppedForUpgrade && result != ERROR_INVALID_PARAMETER && result != ERROR_BUSY)
             RecordDiagnostic(DiagnosticSource::Launcher, "launcher_failed", static_cast<DWORD>(result));
         return result;
     } catch (...) {

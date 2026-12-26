@@ -18,6 +18,10 @@ namespace {
 
 constexpr int TabTextInset = 7;
 constexpr int TabGap = 8;
+constexpr size_t ClosedTabLimit = 20;
+constexpr UINT RestoreFailedMessage = WM_APP + 0x472;
+
+enum TabMenuCommand : UINT { DuplicateCommand = 1, CloseCommand, CloseOthersCommand, CloseRightCommand, ReopenCommand };
 
 COLORREF Blend(COLORREF base, COLORREF foreground, int percent)
 {
@@ -67,8 +71,9 @@ HRESULT ReadCurrentFolder(IShellView& view, FolderId& id)
     ComPtr<IFolderView> folderView;
     ComPtr<IPersistFolder2> folder;
     HRESULT result = view.QueryInterface(IID_PPV_ARGS(folderView.GetAddressOf()));
-    if (SUCCEEDED(result)) result = folderView->GetFolder(IID_PPV_ARGS(folder.GetAddressOf()));
+    if (SUCCEEDED(result) && folderView) result = folderView->GetFolder(IID_PPV_ARGS(folder.GetAddressOf()));
     if (FAILED(result)) return result;
+    if (!folder) return E_FAIL;
     PIDLIST_ABSOLUTE pidl = nullptr;
     result = folder->GetCurFolder(&pidl);
     if (FAILED(result) || !pidl) {
@@ -154,14 +159,24 @@ bool FolderTabs::Insert(FolderId folder, size_t position)
     return true;
 }
 
+void FolderTabs::ExpireNavigation()
+{
+    if (pending_ && GetTickCount64() >= pending_->deadline) CancelNavigation(*pending_);
+}
+
 void FolderTabs::Observe()
 {
+    ExpireNavigation();
     const auto browser = browser_;
     if (!browser || !IsWindow(parent_)) return;
+    const auto serial = navigationSerial_;
     ComPtr<IShellView> view;
     FolderId current;
-    if (FAILED(browser->QueryActiveShellView(view.GetAddressOf())) || !view ||
-        FAILED(ReadCurrentFolder(*view.Get(), current))) return;
+    const bool readable = SUCCEEDED(browser->QueryActiveShellView(view.GetAddressOf())) && view &&
+        SUCCEEDED(ReadCurrentFolder(*view.Get(), current));
+    // Shell calls can pump messages or return after the deadline, even on failure.
+    ExpireNavigation();
+    if (!readable || serial != navigationSerial_ || browser.Get() != browser_.Get() || !IsWindow(parent_)) return;
 
     if (tabs_.empty()) {
         if (Insert(std::move(current), 0)) Layout(width_, height_, dpi_);
@@ -169,13 +184,12 @@ void FolderTabs::Observe()
     }
     if (pending_) {
         const auto next = *pending_;
-        if (ILIsEqual(current.get(), tabs_[next.destination].folder.get())) {
-            pending_.reset();
-            Commit(next.destination, next.action);
-            return;
-        }
-        if (GetTickCount64() < next.deadline) return;
-        CancelNavigation(next);
+        const bool matched = ILIsEqual(current.get(), tabs_[next.destination].folder.get());
+        ExpireNavigation();
+        if (!pending_ || serial != navigationSerial_ || !matched) return;
+        pending_.reset();
+        Commit(next.destination, next.action);
+        return;
     }
     auto& tab = tabs_[active_];
     if (!ILIsEqual(current.get(), tab.folder.get())) {
@@ -192,7 +206,9 @@ void FolderTabs::Observe()
 void FolderTabs::Activate(size_t destination, Action action)
 {
     if (pending_ || destination >= tabs_.size() || destination == active_) return;
+    const HWND label = tabs_[destination].select;
     Observe();
+    if (pending_ || destination >= tabs_.size() || tabs_[destination].select != label || !IsWindow(parent_)) return;
     if (ILIsEqual(tabs_[active_].folder.get(), tabs_[destination].folder.get())) {
         Commit(destination, action);
         return;
@@ -204,11 +220,13 @@ void FolderTabs::Activate(size_t destination, Action action)
         CancelNavigation(navigation);
         return;
     }
+    const auto serial = ++navigationSerial_;
     pending_ = navigation;
     const HRESULT result = browser->BrowseObject(target.get(),
         SBSP_SAMEBROWSER | SBSP_ABSOLUTE | SBSP_CREATENOHISTORY);
+    if (!pending_ || serial != navigationSerial_) return;
     if (FAILED(result)) {
-        if (pending_) CancelNavigation(navigation);
+        CancelNavigation(navigation);
     } else {
         Observe();
     }
@@ -240,8 +258,47 @@ void FolderTabs::CloseTab(size_t index)
     } else if (index == active_) {
         Activate(index + 1 < tabs_.size() ? index + 1 : index - 1, Action::CloseActive);
     } else {
-        Remove(index);
+        RememberAndRemove(index);
         Layout(width_, height_, dpi_);
+    }
+}
+
+void FolderTabs::CloseTabs(size_t keep, bool rightOnly)
+{
+    if (pending_ || keep >= tabs_.size() || (rightOnly && keep + 1 == tabs_.size())) return;
+    if (keep == active_ || (rightOnly && active_ < keep)) {
+        RemoveTabs(keep, rightOnly);
+        Layout(width_, height_, dpi_);
+    } else {
+        Activate(keep, rightOnly ? Action::CloseRight : Action::CloseOthers);
+    }
+}
+
+void FolderTabs::RemoveTabs(size_t keep, bool rightOnly)
+{
+    const size_t first = rightOnly ? keep + 1 : 0;
+    for (size_t remaining = tabs_.size(); remaining > first; --remaining) {
+        const size_t index = remaining - 1;
+        if (index != keep) RememberAndRemove(index);
+    }
+}
+
+void FolderTabs::RememberAndRemove(size_t index)
+{
+    recentlyClosed_.push_back(std::move(tabs_[index].folder));
+    if (recentlyClosed_.size() > ClosedTabLimit) recentlyClosed_.erase(recentlyClosed_.begin());
+    Remove(index);
+}
+
+void FolderTabs::ReopenTab()
+{
+    if (pending_ || tabs_.empty() || recentlyClosed_.empty()) return;
+    FolderId folder(ILCloneFull(recentlyClosed_.back().get()));
+    const size_t position = tabs_.size();
+    if (folder && Insert(std::move(folder), position)) {
+        Activate(position, Action::Reopen);
+    } else {
+        PostMessageW(add_, RestoreFailedMessage, 0, 0);
     }
 }
 
@@ -264,16 +321,28 @@ void FolderTabs::Commit(size_t destination, Action action)
 {
     const size_t previous = active_;
     active_ = destination;
-    if (action == Action::CloseActive) Remove(previous);
+    switch (action) {
+    case Action::CloseActive: RememberAndRemove(previous); break;
+    case Action::CloseOthers: RemoveTabs(destination, false); break;
+    case Action::CloseRight: RemoveTabs(destination, true); break;
+    case Action::Reopen: recentlyClosed_.pop_back(); break;
+    case Action::Select:
+    case Action::OpenNew:
+        break;
+    }
     Layout(width_, height_, dpi_);
 }
 
-void FolderTabs::CancelNavigation(const Navigation& navigation)
+void FolderTabs::CancelNavigation(Navigation navigation)
 {
     pending_.reset();
-    if (navigation.action == Action::OpenNew) Remove(navigation.destination);
+    if (navigation.action == Action::OpenNew || navigation.action == Action::Reopen)
+        Remove(navigation.destination);
     Layout(width_, height_, dpi_);
-    MessageBeep(MB_ICONWARNING);
+    if (navigation.action == Action::Reopen)
+        PostMessageW(add_, RestoreFailedMessage, 0, 0);
+    else
+        MessageBeep(MB_ICONWARNING);
 }
 
 void FolderTabs::SetLayoutOptions(int leadingWidthDip, int topPaddingDip)
@@ -369,6 +438,9 @@ LRESULT CALLBACK FolderTabs::TabButtonProc(HWND window, UINT message, WPARAM wPa
     auto& owner = *reinterpret_cast<FolderTabs*>(context);
     const bool ownsDrag = owner.drag_ && owner.drag_->label == window;
     switch (message) {
+    case RestoreFailedMessage:
+        MessageBoxW(owner.root_, ExplorerText(L"无法恢复标签。请检查目录是否可访问。"), L"LYwintabs", MB_OK | MB_ICONWARNING);
+        return 0;
     case WM_LBUTTONDOWN:
         if (!owner.pending_ && owner.tabs_.size() > 1 &&
             std::ranges::find(owner.tabs_, window, &Tab::select) != owner.tabs_.end()) {
@@ -568,13 +640,24 @@ bool FolderTabs::Command(HWND source)
 
 bool FolderTabs::ContextMenu(HWND source, LPARAM point)
 {
-    const auto tab = std::ranges::find_if(tabs_, [source](const Tab& item) { return item.select == source; });
-    if (tab == tabs_.end()) return false;
-    const size_t index = static_cast<size_t>(tab - tabs_.begin());
+    const auto hit = [source](const Tab& tab) { return tab.select == source || tab.close == source; };
+    const auto tab = std::ranges::find_if(tabs_, hit);
+    const bool onTab = tab != tabs_.end();
+    if (!onTab && (source != parent_ || tabs_.empty())) return false;
     const HMENU menu = CreatePopupMenu();
     if (!menu) return true;
-    AppendMenuW(menu, MF_STRING, 1, ExplorerText(L"复制标签"));
-    AppendMenuW(menu, MF_STRING, 2, ExplorerText(L"关闭标签"));
+    const UINT ready = pending_ ? MF_GRAYED : MF_ENABLED;
+    if (onTab) {
+        AppendMenuW(menu, MF_STRING | ready, DuplicateCommand, ExplorerText(L"复制标签"));
+        AppendMenuW(menu, MF_STRING | ready, CloseCommand, ExplorerText(L"关闭标签"));
+        AppendMenuW(menu, MF_STRING | (tabs_.size() > 1 ? ready : MF_GRAYED),
+            CloseOthersCommand, ExplorerText(L"关闭其他标签"));
+        AppendMenuW(menu, MF_STRING | (tab + 1 != tabs_.end() ? ready : MF_GRAYED),
+            CloseRightCommand, ExplorerText(L"关闭右侧标签"));
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuW(menu, MF_STRING | (recentlyClosed_.empty() ? MF_GRAYED : ready),
+        ReopenCommand, ExplorerText(L"恢复刚关闭的标签"));
     RECT bounds{};
     GetWindowRect(source, &bounds);
     UINT chosen;
@@ -585,9 +668,19 @@ bool FolderTabs::ContextMenu(HWND source, LPARAM point)
             0, parent_, nullptr);
     }
     DestroyMenu(menu);
-    if (IsWindow(parent_)) {
-        if (chosen == 1) Duplicate(index);
-        if (chosen == 2) CloseTab(index);
+    if (!IsWindow(parent_) || !chosen) return true;
+    if (chosen == ReopenCommand) {
+        ReopenTab();
+        return true;
+    }
+    const auto current = std::ranges::find_if(tabs_, hit);
+    if (current == tabs_.end()) return true;
+    const size_t index = static_cast<size_t>(current - tabs_.begin());
+    switch (chosen) {
+    case DuplicateCommand: Duplicate(index); break;
+    case CloseCommand: CloseTab(index); break;
+    case CloseOthersCommand: CloseTabs(index, false); break;
+    case CloseRightCommand: CloseTabs(index, true); break;
     }
     return true;
 }

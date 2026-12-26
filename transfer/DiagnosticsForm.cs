@@ -22,6 +22,7 @@ internal sealed class DiagnosticsForm : Form
     private readonly CancellationTokenSource closing = new();
     private readonly DiagnosticReceiptStore receiptStore = new();
     private Dictionary<string, DiagnosticReceipt> receipts = [];
+    private readonly HashSet<string> eligibleExplorerCrashes = [];
     private DiagnosticReport? report;
     private DiagnosticEndpoint? endpoint;
     private bool busy;
@@ -99,6 +100,7 @@ internal sealed class DiagnosticsForm : Form
                 foreach (var item in DiagnosticUpload.ChooseEvents(report, endpoint))
                 {
                     string key = DiagnosticReceiptStore.Key(endpoint.Endpoint.AbsoluteUri, item);
+                    if (item.ErrorCode == DiagnosticUpload.ExplorerCrashCode) eligibleExplorerCrashes.Add(key);
                     if (!receipts.ContainsKey(key)) known.Add(new Choice(key, item));
                 }
             }
@@ -123,6 +125,7 @@ internal sealed class DiagnosticsForm : Form
         export.Enabled = !busy && report is not null;
         events.Enabled = !busy && events.Items.Count != 0;
         send.Enabled = !busy && selected is not null && endpoint is not null &&
+            (selected.Report.ErrorCode != DiagnosticUpload.ExplorerCrashCode || eligibleExplorerCrashes.Contains(selected.Key)) &&
             (saved?.CanSend(endpoint, DateTimeOffset.UtcNow) ??
                 DiagnosticReceiptStore.IsReportable(selected.Report, DateTimeOffset.UtcNow));
         copy.Enabled = !busy && saved is not null && !saved.Expired(DateTimeOffset.UtcNow);

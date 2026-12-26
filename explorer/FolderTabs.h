@@ -35,6 +35,7 @@ public:
     ~FolderTabs();
     void SetBrowser(IShellBrowser* browser) { browser_ = browser; }
     bool HasBrowser() const { return browser_ != nullptr; }
+    void ExpireNavigation();
     void Observe();
     void SetFont(HFONT font);
     void SetLayoutOptions(int leadingWidthDip, int topPaddingDip);
@@ -56,7 +57,7 @@ private:
         HWND close;
     };
 
-    enum class Action { Select, CloseActive, OpenNew };
+    enum class Action { Select, CloseActive, CloseOthers, CloseRight, OpenNew, Reopen };
 
     struct Navigation {
         size_t destination;
@@ -77,9 +78,13 @@ private:
     void NewTab();
     void Duplicate(size_t index);
     void CloseTab(size_t index);
+    void CloseTabs(size_t keep, bool rightOnly);
+    void RemoveTabs(size_t keep, bool rightOnly);
+    void RememberAndRemove(size_t index);
+    void ReopenTab();
     void Remove(size_t index);
     void Commit(size_t destination, Action action);
-    void CancelNavigation(const Navigation& navigation);
+    void CancelNavigation(Navigation navigation);
     void ShowAllTabs();
     HWND Button(const wchar_t* label);
     HFONT Font() const;
@@ -93,7 +98,9 @@ private:
 
     Microsoft::WRL::ComPtr<IShellBrowser> browser_;
     std::vector<Tab> tabs_;
+    std::vector<FolderId> recentlyClosed_;
     std::optional<Navigation> pending_;
+    ULONGLONG navigationSerial_ = 0;
     std::optional<Drag> drag_;
     HWND parent_ = nullptr;
     HWND root_ = nullptr;

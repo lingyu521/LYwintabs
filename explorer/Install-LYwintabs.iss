@@ -1,7 +1,8 @@
 ﻿#define ProductName "LYwintabs"
-#define PackageVersion "0.1.0-preview.52"
+#define PackageVersion "0.1.0-preview.56"
 #define PluginName "LYwintabs.Explorer.dll"
 #define LauncherName "LYwintabs.Launcher.exe"
+#define HandoffName "LYwintabs.Handoff.exe"
 #define TransferPath "Transfer\LYwintabs.Transfer.exe"
 #define PayloadPath "{app}\" + BuildTag
 #define PluginHash GetSHA256OfFile(PluginDll)
@@ -40,10 +41,11 @@
 #define ShortcutName "LYwintabs 文件资源管理器"
 
 [Setup]
+SetupMutex=Local\LYwintabs.Setup
 AppId={code:InstallAppId}
 AppName={#ProductName}
 AppVersion={#PackageVersion}
-VersionInfoVersion=0.1.0.52
+VersionInfoVersion=0.1.0.56
 VersionInfoProductTextVersion={#PackageVersion}
 LicenseFile=..\EULA.txt
 DefaultDirName={autopf64}\LYwintabs
@@ -82,6 +84,7 @@ LicenseAccepted=我同意此协议(&A)
 LicenseNotAccepted=我不同意此协议(&D)
 
 [Files]
+Source: "{#LauncherExe}"; DestName: "{#HandoffName}"; Flags: dontcopy
 Source: "{#PluginDll}"; DestDir: "{#PayloadPath}"; DestName: "{#PluginName}"; Flags: ignoreversion uninsrestartdelete; Check: NeedsInstalledFileCopy('{#PluginName}', '{#PluginHash}')
 Source: "{#LauncherExe}"; DestDir: "{#PayloadPath}"; DestName: "{#LauncherName}"; Flags: ignoreversion uninsrestartdelete; Check: NeedsInstalledFileCopy('{#LauncherName}', '{#LauncherHash}')
 Source: "{#TransferDir}\*"; DestDir: "{#PayloadPath}\Transfer"; Excludes: "*.pdb,diagnostics-endpoint.json"; Flags: ignoreversion recursesubdirs; Check: not IsAdminInstallMode
@@ -105,8 +108,7 @@ Root: HKA; Subkey: "{#CommandKey}"; ValueType: string; ValueData: "LYwintabs 收
 Root: HKA; Subkey: "{#CommandKey}"; ValueType: string; ValueName: "ExplorerCommandHandler"; ValueData: "{#LiteralClassId}"
 
 [Run]
-Filename: "{#PayloadPath}\{#LauncherName}"; Parameters: "--stop"; Flags: waituntilterminated runhidden runasoriginaluser; Check: not IsAdminInstallMode
-Filename: "{#PayloadPath}\{#LauncherName}"; Parameters: "{code:LaunchParameters|start}"; Flags: nowait runasoriginaluser
+Filename: "{#PayloadPath}\{#LauncherName}"; Parameters: "{code:LaunchParameters|start}"; Flags: nowait runasoriginaluser; BeforeInstall: FinishPrivateUpgrade
 
 [Icons]
 Name: "{autoprograms}\{#ShortcutName}"; Filename: "{#PayloadPath}\{#LauncherName}"; Parameters: "{code:LaunchParameters|open}"; Comment: "打开已启用 LYwintabs 的资源管理器"; Flags: uninsneveruninstall
@@ -118,6 +120,7 @@ var
   PreserveStartupOptOut: Boolean;
   PreviousPayload: String;
   AttachBlocked: Boolean;
+  UpgradeBlocked, ResumeWatcher: Boolean;
 
 function DirectoryAttributes(const Path: String): LongWord;
   external 'GetFileAttributesW@kernel32.dll stdcall';
@@ -288,6 +291,117 @@ begin
   Result := CloseTransferAt(ExpandConstant('{#PayloadPath}\{#TransferPath}'), '{#TransferHash}');
 end;
 
+function PrivateRegistrationMatches(const Payload: String): Boolean;
+var
+  Handler, Dll: String;
+begin
+  Result := RegQueryStringValue(HKCU, '{#CommandKey}', 'ExplorerCommandHandler', Handler)
+    and (CompareText(Handler, '{#ClassId}') = 0)
+    and RegQueryStringValue(HKCU, '{#ClassKey}\InprocServer32', '', Dll)
+    and (CompareText(Dll, AddBackslash(Payload) + '{#PluginName}') = 0);
+end;
+
+function ReleaseUpgradeBlock(): Boolean;
+var
+  Pending: Cardinal;
+begin
+  Result := not UpgradeBlocked;
+  if Result then Exit;
+  // Value 1 belongs to uninstall. Never clear another operation's barrier.
+  Result := not RegValueExists(HKCU, '{#ClassKey}', 'UninstallPending')
+    or (RegQueryDWordValue(HKCU, '{#ClassKey}', 'UninstallPending', Pending)
+      and (Pending = 2) and RegDeleteValue(HKCU, '{#ClassKey}', 'UninstallPending'));
+  if Result then UpgradeBlocked := False;
+end;
+
+procedure FinishPrivateUpgrade();
+begin
+  if IsAdminInstallMode then Exit;
+  if not PrivateRegistrationMatches(ExpandConstant('{#PayloadPath}')) or not ReleaseUpgradeBlock() then
+    RaiseException('无法确认新版本注册或解除启用暂停，请重新运行安装程序。');
+  ResumeWatcher := False;
+end;
+
+procedure RecoverPrivateUpgrade();
+var
+  ExitCode: Integer;
+begin
+  if not UpgradeBlocked and not ResumeWatcher then Exit;
+  if not ReleaseUpgradeBlock() then begin
+    Log('Unable to release the upgrade barrier. Retry Setup.');
+    Exit;
+  end;
+  if ResumeWatcher and not IsAdminInstallMode and not IsAdmin
+    and PrivateRegistrationMatches(PreviousPayload) then begin
+    ResumeWatcher := False;
+    if not Exec(AddBackslash(PreviousPayload) + '{#LauncherName}', '', '', SW_HIDE, ewNoWait, ExitCode) then
+      Log('Unable to resume the previous watcher. Reopen the LYwintabs shortcut.');
+  end;
+end;
+
+procedure DeinitializeSetup();
+begin
+  RecoverPrivateUpgrade();
+end;
+
+function PreparePrivateUpgrade(): String;
+var
+  Pending: Cardinal;
+  Helper, OldTransfer: String;
+  ExitCode: Integer;
+begin
+  Result := '请使用当前账户以普通权限启动安装程序。';
+  if IsAdmin then Exit;
+  // Both scopes share the same watcher and bar markers. Never stop a machine
+  // watcher or dispatch a detach when ownership cannot be established.
+  Result := '无法确认旧版安装归属。请检查当前用户与全用户安装及卸载状态后重试。';
+  if RegKeyExists(HKLM, '{#ClassKey}\InprocServer32') or RegKeyExists(HKLM, '{#CommandKey}') then Exit;
+  if PreviousPayload = '' then begin
+    if RegKeyExists(HKCU, '{#CommandKey}') or RegKeyExists(HKCU, '{#ClassKey}\InprocServer32') then Exit;
+  end else if not PrivateRegistrationMatches(PreviousPayload) then Exit;
+  if RegValueExists(HKCU, '{#ClassKey}', 'UninstallPending')
+    and not ((PreviousPayload <> '') and RegQueryDWordValue(HKCU, '{#ClassKey}', 'UninstallPending', Pending)
+      and (Pending = 2)) then Exit;
+  Result := '请等待局域网传输结束并关闭互传面板，再重试安装。';
+  if (CompareText(PreviousPayload, ExpandConstant('{#PayloadPath}')) <> 0) and not CloseTransferPanel() then Exit;
+  if PreviousPayload = '' then begin
+    Result := '';
+    Exit;
+  end;
+  Result := '无法准备旧版资源管理器栏交接，请退出并重新运行安装程序。';
+  OldTransfer := AddBackslash(PreviousPayload) + '{#TransferPath}';
+  if not FileExists(OldTransfer) or not FileExists(AddBackslash(PreviousPayload) + '{#LauncherName}') then begin
+    Result := '旧版启动器或互传组件缺失，无法安全交接。请先修复旧版安装。';
+    Exit;
+  end;
+  Helper := ExpandConstant('{tmp}\{#HandoffName}');
+  if not FileExists(Helper) then ExtractTemporaryFile('{#HandoffName}');
+  if CompareText(GetSHA256OfFile(Helper), '{#LauncherHash}') <> 0 then Exit;
+  UpgradeBlocked := RegWriteDWordValue(HKCU, '{#ClassKey}', 'UninstallPending', 2);
+  if not UpgradeBlocked then Exit;
+  try
+    Result := '请等待局域网传输结束并关闭互传面板，再重试安装。';
+    if not CloseTransferAt(OldTransfer, '') then Exit;
+    Result := '旧版资源管理器栏尚未安全撤下。请结束菜单、对话框或文件操作后重试，必要时正常关闭旧窗口。';
+    if not Exec(Helper, '--handoff', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then Exit;
+    ResumeWatcher := ExitCode = $20000001;
+    if (ExitCode <> 0) and not ResumeWatcher then begin
+      Log('Upgrade handoff failed. Code: ' + IntToStr(ExitCode));
+      Exit;
+    end;
+    // A request already dispatched before the barrier could have started a helper.
+    Result := '请等待旧版互传退出后重试安装。';
+    if not PrivateRegistrationMatches(PreviousPayload) or not FileExists(OldTransfer)
+      or not CloseTransferAt(OldTransfer, '') then Exit;
+    Result := '';
+  finally
+    if Result <> '' then begin
+      RecoverPrivateUpgrade();
+      if UpgradeBlocked then Result := '无法解除旧版启用暂停，请退出安装后重新运行安装程序。';
+    end;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
@@ -312,10 +426,7 @@ begin
       Result := '无法使用重解析点或文件作为全用户互传目录。';
     Exit;
   end;
-  if ((PreviousPayload <> '') and (CompareText(PreviousPayload, ExpandConstant('{#PayloadPath}')) <> 0)
-    and not CloseTransferAt(AddBackslash(PreviousPayload) + '{#TransferPath}', ''))
-    or not CloseTransferPanel() then
-    Result := '请完成或取消局域网传输并关闭互传面板，再继续安装。';
+  Result := PreparePrivateUpgrade();
 end;
 
 procedure CurStepChanged(Step: TSetupStep);
@@ -325,7 +436,8 @@ var
 begin
   if Step <> ssPostInstall then
     Exit;
-  RegDeleteValue(HKA, '{#ClassKey}', 'UninstallPending');
+  if IsAdminInstallMode then
+    RegDeleteValue(HKA, '{#ClassKey}', 'UninstallPending');
   HasStartupValue := RegValueExists(HKA, '{#StartupKey}', '{#StartupName}');
   if HasStartupValue then begin
     if (StartupBeforeUpgrade = '')

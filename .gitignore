@@ -8,3 +8,9 @@
 /explorer/*.user
 /transfer/bin/
 /transfer/obj/
+/transfer-macos/bin/
+/transfer-macos/obj/
+/scripts/**/__pycache__/
+/transfer-macos/__pycache__/
+/local/协作/
+/项目管理/**/__pycache__/

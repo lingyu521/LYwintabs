@@ -21,6 +21,8 @@ namespace LYIsland.Transfer;
 /// <summary>In-process, consent-based LocalSend v2 HTTPS transport. No external GUI or shell process.</summary>
 public sealed partial class LanNode : IAsyncDisposable
 {
+    private static readonly SslProtocols TransferTls = OperatingSystem.IsMacOS()
+        ? SslProtocols.Tls12 : SslProtocols.Tls12 | SslProtocols.Tls13;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private const int TransferBufferSize = 128 * 1024;
     private const int ProgressIntervalMilliseconds = 125;
@@ -62,7 +64,7 @@ public sealed partial class LanNode : IAsyncDisposable
     public string Alias => Volatile.Read(ref _alias);
     public string Fingerprint { get; private set; } = "";
     public string ReceiveDirectory => Volatile.Read(ref _receiveDirectory);
-    public string? LastError => Volatile.Read(ref _lastError);
+    public string? LastError => Volatile.Read(ref _lastError) ?? Volatile.Read(ref _discoveryError);
     public TransferStatus Status
     {
         get
@@ -125,7 +127,7 @@ public sealed partial class LanNode : IAsyncDisposable
                                 https.ClientCertificateValidation = (certificate, _, _) => certificate is not null
                                     && DateTime.UtcNow >= certificate.NotBefore.ToUniversalTime()
                                     && DateTime.UtcNow <= certificate.NotAfter.ToUniversalTime();
-                                https.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+                                https.SslProtocols = TransferTls;
                             });
                         });
                     });
@@ -167,10 +169,10 @@ public sealed partial class LanNode : IAsyncDisposable
             }
             if (!IsListening) throw new IOException("无法启动局域网接收服务，请检查端口占用。", last);
             reportStep?.Invoke(null);
-            if (_options.EnableDiscovery) StartDiscovery();
+            await RefreshNetworkAsync(LocalInterfaces(), false);
+            _networkMonitor = MonitorNetworkAsync();
             _maintenance = MaintenanceAsync();
             _rateMaintenance = RefreshRateAsync();
-            RaiseChanged();
             if (_options.EnableDiscovery) await DiscoverAsync();
         }
         catch (Exception ex)
@@ -226,6 +228,7 @@ public sealed partial class LanNode : IAsyncDisposable
     {
         if (_identity is null) return null;
         if (!IPAddress.TryParse(address, out var ip) || !TransferSafety.IsLocalAddress(ip, _options.AllowLoopback)) return null;
+        long revision = NetworkRevision;
         string? capturedFingerprint = null;
         using var client = CreateClient(expectedFingerprint, captured => capturedFingerprint = captured);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -240,11 +243,12 @@ public sealed partial class LanNode : IAsyncDisposable
             if (info is null || !TransferSafety.ValidFingerprint(capturedFingerprint)
                 || !string.Equals(info.Fingerprint, capturedFingerprint, StringComparison.OrdinalIgnoreCase)) return null;
             if (info.Fingerprint.Equals(Fingerprint, StringComparison.OrdinalIgnoreCase)) return null;
+            if (NetworkRevision != revision) return null;
             RememberPeer(info, ip, capturedFingerprint!, port);
             _lastError = null;
             return _peers.GetValueOrDefault(capturedFingerprint!);
         }
-        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException or JsonException or AuthenticationException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException or InvalidDataException or JsonException or AuthenticationException)
         {
             if (expectedFingerprint is null)
             { _lastError = "暂时无法连接该电脑，请确认对方已打开互传面板、端口正确且网络可互访。"; RaiseChanged(); }
@@ -256,7 +260,7 @@ public sealed partial class LanNode : IAsyncDisposable
     {
         var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, ClientCertificateOptions = ClientCertificateOption.Manual };
         handler.ClientCertificates.Add(_identity!);
-        handler.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+        handler.SslProtocols = TransferTls;
         handler.ServerCertificateCustomValidationCallback = (_, certificate, _, _) =>
         {
             if (certificate is null || DateTime.UtcNow < certificate.NotBefore.ToUniversalTime()
@@ -365,10 +369,14 @@ public sealed partial class LanNode : IAsyncDisposable
     private async Task MaintenanceAsync()
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
+        var previous = DateTimeOffset.UtcNow;
         try
         {
             while (await timer.WaitForNextTickAsync(_lifetime.Token))
             {
+                var now = DateTimeOffset.UtcNow;
+                bool resumed = now - previous > TimeSpan.FromMinutes(1);
+                previous = now;
                 bool changed = false;
                 foreach (var pair in _peers)
                     if (DateTimeOffset.UtcNow - pair.Value.LastSeen > TimeSpan.FromMinutes(2)) changed |= _peers.TryRemove(pair.Key, out _);
@@ -376,8 +384,13 @@ public sealed partial class LanNode : IAsyncDisposable
                     if (DateTimeOffset.UtcNow - pair.Value > TimeSpan.FromMinutes(2)) _prepareAttempts.TryRemove(pair.Key, out _);
                 lock (_gate)
                 {
-                    if (_incoming is { Resume: null } session && DateTimeOffset.UtcNow - session.LastActivity > TimeSpan.FromMinutes(5))
-                        FinishIncoming(session, TransferPhase.Cancelled, "传输长时间无响应，已取消。");
+                    if (_incoming is { Resume: null } session)
+                    {
+                        // A suspended process cannot observe progress. Give the live stream time to resume.
+                        if (resumed) session.LastActivity = now;
+                        else if (now - session.LastActivity > TimeSpan.FromMinutes(5))
+                            FinishIncoming(session, TransferPhase.Cancelled, "传输长时间无响应，已取消。");
+                    }
                 }
                 if (_options.EnableDiscovery) await AnnounceAsync(true);
                 if (changed) RaiseChanged();
@@ -418,6 +431,7 @@ public sealed partial class LanNode : IAsyncDisposable
             IsListening = false;
             await CancelAsync();
             await _lifetime.CancelAsync();
+            if (_networkMonitor is not null) await _networkMonitor;
             _discoverySocket?.Dispose();
             if (_server is not null)
             {

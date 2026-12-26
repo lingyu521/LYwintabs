@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net.Http;
 using System.Security;
 using System.Security.Cryptography;
@@ -45,6 +46,26 @@ internal sealed record OnlineDiagnostic(int SchemaVersion, string ConsentVersion
 
 internal static class DiagnosticUpload
 {
+    internal const string ExplorerCrashCode = "explorer_extension_crash";
+
+    private static bool MatchesExplorerAttachment(DiagnosticReport report, CrashRecord crash)
+    {
+        if (report.ExplorerImageTimestamp is not > 0 ||
+            !uint.TryParse(crash.ModuleTimestamp, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture,
+                out uint timestamp) || timestamp != report.ExplorerImageTimestamp)
+            return false;
+
+        bool attachmentObserved = false;
+        foreach (var record in report.Runtime)
+        {
+            if (record.Component != "explorer" || record.ProcessId != crash.ProcessId ||
+                record.OccurredAt < crash.ProcessStartedAt || record.OccurredAt > crash.OccurredAt) continue;
+            if (record.Version != report.Version) return false;
+            if (record.Event is "attach_begin" or "attach_ready") attachmentObserved = true;
+        }
+        return attachmentObserved;
+    }
+
     internal static OnlineDiagnostic[] ChooseEvents(DiagnosticReport report, DiagnosticEndpoint endpoint)
     {
         var items = new List<OnlineDiagnostic>();
@@ -77,15 +98,17 @@ internal static class DiagnosticUpload
             if (item is not { EventId: 1000, ProcessId: > 0, ProcessStartedAt: not null }) continue;
             var error = (item.Application, item.FaultingModule) switch
             {
-                ("explorer.exe", "LYwintabs.Explorer.dll") => Event(item.OccurredAt, "explorer_extension_crash",
+                ("explorer.exe", "LYwintabs.Explorer.dll") when MatchesExplorerAttachment(report, item) =>
+                    Event(item.OccurredAt, ExplorerCrashCode,
                     "explorer", "fatal", "WindowsApplicationError", "File Explorer reported a fault in the LYwintabs extension"),
-                ("LYwintabs.Transfer.exe", _) => Event(item.OccurredAt, "transfer_process_crash",
+                ("LYwintabs.Transfer.exe", _) when report.Runtime.FirstOrDefault(record => record.Component == "transfer" &&
+                    record.ProcessId == item.ProcessId && record.OccurredAt >= item.ProcessStartedAt &&
+                    record.OccurredAt <= item.OccurredAt)?.Version == report.Version =>
+                    Event(item.OccurredAt, "transfer_process_crash",
                     "transfer", "fatal", "WindowsApplicationError", "Windows reported a crash in the LAN transfer process"),
                 _ => null
             };
-            if (error is not null && report.Runtime.FirstOrDefault(record => record.Component == error.Module &&
-                record.ProcessId == item.ProcessId && record.OccurredAt >= item.ProcessStartedAt &&
-                record.OccurredAt <= item.OccurredAt)?.Version == report.Version) items.Add(error);
+            if (error is not null) items.Add(error);
         }
         return items.Where(item => item.OccurredAt >= report.CollectedAt.AddDays(-7) &&
                 item.OccurredAt <= report.CollectedAt.AddMinutes(5))

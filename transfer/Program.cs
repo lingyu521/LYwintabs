@@ -63,8 +63,12 @@ internal static class Program
             ApplicationConfiguration.Initialize();
             string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "LYwintabs", "Transfer");
-            var node = new LanNode(new LanNodeOptions(data, DefaultReceiveDirectory(), Environment.MachineName));
-            using var panel = new TransferPanel(node, new DeviceNickname(data), show, close, history: new TransferHistory(data));
+            var preference = new ReceiveDirectoryPreference(data);
+            string desktop = DefaultReceiveDirectory();
+            string? saved = preference.Read(desktop);
+            var node = new LanNode(new LanNodeOptions(data, saved ?? desktop, Environment.MachineName));
+            using var panel = new TransferPanel(node, new DeviceNickname(data), show, close,
+                history: new TransferHistory(data), preference: preference, invalidDestination: saved is null);
             string pluginPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "LYwintabs.Explorer.dll"));
             using var installationWatch = new System.Windows.Forms.Timer { Interval = 1000 };
             installationWatch.Tick += (_, _) =>

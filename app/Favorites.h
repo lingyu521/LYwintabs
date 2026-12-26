@@ -29,7 +29,7 @@ public:
     HRESULT Initialize();
     HRESULT Load(std::vector<Favorite>& items) const;
     HRESULT Update(FavoriteChange change, const Favorite& item, std::vector<Favorite>& items,
-        BookmarkPosition position = {}) const;
+        BookmarkPosition position = {}, const Favorite* expected = nullptr) const;
 
 private:
     HRESULT Save(const std::vector<Favorite>& items) const;

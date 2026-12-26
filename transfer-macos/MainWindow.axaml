@@ -1,0 +1,156 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:core="using:LYIsland.Transfer"
+        xmlns:local="using:LYwintabs.Transfer.Mac"
+        x:Class="LYwintabs.Transfer.Mac.MainWindow"
+        Icon="avares://LYwintabs.Transfer.Mac/Assets/LYwintabs.ico"
+        Width="880" Height="650" MinWidth="710" MinHeight="540"
+        WindowStartupLocation="CenterScreen" Title="LYwintabs">
+  <Grid Margin="26,20,26,18" RowDefinitions="Auto,*,Auto">
+    <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,12">
+      <StackPanel Orientation="Horizontal" Spacing="11" VerticalAlignment="Center">
+        <PathIcon Width="24" Height="24" Foreground="{DynamicResource Blue}"
+                  Data="M3,6 H16 L13,3 L14.4,1.6 L20,7 L14.4,12.4 L13,11 L16,8 H3 Z M21,18 H8 L11,21 L9.6,22.4 L4,17 L9.6,11.6 L11,13 L8,16 H21 Z" />
+        <StackPanel Spacing="2">
+          <TextBlock Text="LYwintabs" FontSize="22" FontWeight="SemiBold" />
+          <TextBlock x:Name="Subtitle" Classes="muted" />
+        </StackPanel>
+      </StackPanel>
+      <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2" MaxWidth="260">
+        <TextBlock x:Name="LocalDevice" TextAlignment="Right" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" />
+        <TextBlock x:Name="ListenerStatus" TextAlignment="Right" Classes="muted" />
+      </StackPanel>
+    </Grid>
+
+    <TabControl x:Name="Pages" Grid.Row="1" Classes="transferTabs">
+      <TabItem x:Name="SendTab" Header="Send">
+        <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+          <Grid ColumnDefinitions="*,1.13*" ColumnSpacing="14" Margin="0,13,0,12">
+            <Border x:Name="DropArea" Classes="panel" DragDrop.AllowDrop="True">
+              <Grid RowDefinitions="Auto,Auto,*,Auto" RowSpacing="9">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock x:Name="QueueHeading" Classes="section" />
+                  <TextBlock x:Name="QueueCount" Grid.Column="1" Classes="muted" VerticalAlignment="Center" />
+                </Grid>
+                <WrapPanel Grid.Row="1" Orientation="Horizontal">
+                  <Button x:Name="AddFiles" Classes="quiet" Click="AddFilesClicked" />
+                  <Button x:Name="AddFolder" Classes="quiet" Click="AddFolderClicked" />
+                </WrapPanel>
+                <Border Grid.Row="2" MinHeight="242" MaxHeight="304" BorderThickness="0,1" BorderBrush="{DynamicResource Line}">
+                  <Grid>
+                    <ListBox x:Name="Queue" Classes="transferList" SelectionMode="Multiple" SelectionChanged="QueueSelectionChanged">
+                      <ListBox.ItemTemplate>
+                        <DataTemplate x:DataType="local:QueuedPath">
+                          <StackPanel>
+                            <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{Binding Parent}" Classes="muted" TextTrimming="CharacterEllipsis" />
+                          </StackPanel>
+                        </DataTemplate>
+                      </ListBox.ItemTemplate>
+                    </ListBox>
+                    <TextBlock x:Name="QueueEmpty" Classes="muted" TextWrapping="Wrap" TextAlignment="Center"
+                               VerticalAlignment="Center" HorizontalAlignment="Center" Margin="18" IsHitTestVisible="False" />
+                  </Grid>
+                </Border>
+                <Button x:Name="Remove" Grid.Row="3" Classes="quiet" Click="RemoveClicked" />
+              </Grid>
+            </Border>
+            <Border Grid.Column="1" Classes="panel" VerticalAlignment="Top">
+              <Grid RowDefinitions="Auto,Auto,242,Auto,Auto" RowSpacing="9">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock x:Name="PeerHeading" Classes="section" VerticalAlignment="Center" />
+                  <Button x:Name="Refresh" Grid.Column="1" Classes="quiet" Click="RefreshClicked" />
+                </Grid>
+                <TextBox x:Name="Search" Grid.Row="1" TextChanged="SearchChanged" />
+                <Border Grid.Row="2" BorderThickness="0,1" BorderBrush="{DynamicResource Line}">
+                  <Grid>
+                    <ListBox x:Name="Peers" Classes="transferList" SelectionChanged="PeerSelectionChanged">
+                      <ListBox.ItemTemplate>
+                        <DataTemplate x:DataType="core:LanPeer">
+                          <StackPanel>
+                            <TextBlock Text="{Binding Alias}" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{Binding AddressLabel}" Classes="muted" TextTrimming="CharacterEllipsis" />
+                          </StackPanel>
+                        </DataTemplate>
+                      </ListBox.ItemTemplate>
+                    </ListBox>
+                    <TextBlock x:Name="PeersEmpty" Classes="muted" TextWrapping="Wrap" TextAlignment="Center"
+                               VerticalAlignment="Center" HorizontalAlignment="Center" Margin="16" IsHitTestVisible="False" />
+                  </Grid>
+                </Border>
+                <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                  <TextBox x:Name="Address" />
+                  <Button x:Name="Connect" Grid.Column="1" Classes="quiet" Click="ConnectClicked" />
+                </Grid>
+                <Grid Grid.Row="4" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                  <TextBlock x:Name="SendTo" Classes="muted" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                  <Button x:Name="Send" Grid.Column="1" MinWidth="85" HorizontalContentAlignment="Center"
+                          Classes="accent" Click="SendClicked" />
+                </Grid>
+              </Grid>
+            </Border>
+          </Grid>
+        </ScrollViewer>
+      </TabItem>
+
+      <TabItem x:Name="ReceiveTab" Header="Receive">
+        <ScrollViewer>
+          <StackPanel Margin="0,13,0,12" Spacing="14">
+            <Border Classes="panel" Padding="20">
+              <StackPanel Spacing="10">
+                <TextBlock x:Name="ReceiveHeading" Classes="section" />
+                <StackPanel Orientation="Horizontal" Spacing="12">
+                  <PathIcon Foreground="{DynamicResource Blue}" Width="23" Height="23" VerticalAlignment="Center"
+                            Data="M11,2 H13 V13 L17,9 L18.4,10.4 L12,17 L5.6,10.4 L7,9 L11,13 Z M4,18 H6 V21 H18 V18 H20 V23 H4 Z" />
+                  <TextBlock x:Name="ReceiveAlias" FontSize="23" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxWidth="550" />
+                </StackPanel>
+                <TextBlock x:Name="ReceiveHint" Classes="muted" TextWrapping="Wrap" />
+                <TextBlock x:Name="LocalAddress" Classes="muted" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
+            <Border Classes="panel">
+              <StackPanel Spacing="9">
+                <TextBlock x:Name="ReceiveDirectoryHeading" Classes="section" />
+                <TextBlock x:Name="ReceiveDirectory" Classes="muted" TextWrapping="Wrap" />
+                <WrapPanel Orientation="Horizontal">
+                  <Button x:Name="ChangeFolder" Classes="quiet" Click="ChangeFolderClicked" />
+                  <Button x:Name="OpenFolder" Classes="quiet" Click="OpenFolderClicked" />
+                </WrapPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <TabItem x:Name="SettingsTab" Header="Settings">
+        <ScrollViewer>
+          <Border Classes="panel" Margin="0,13,0,12" Padding="20" VerticalAlignment="Top">
+            <StackPanel Spacing="12">
+              <TextBlock x:Name="NicknameHeading" Classes="section" />
+              <TextBlock x:Name="NicknameHelp" Classes="muted" TextWrapping="Wrap" />
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" MaxWidth="520" HorizontalAlignment="Left">
+                <TextBox x:Name="Nickname" MaxLength="40" MinWidth="240" />
+                <Button x:Name="SaveNickname" Grid.Column="1" Classes="quiet" Click="SaveNicknameClicked" />
+              </Grid>
+            </StackPanel>
+          </Border>
+        </ScrollViewer>
+      </TabItem>
+    </TabControl>
+
+    <Border Grid.Row="2" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0" Padding="0,9,0,0">
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+        <StackPanel VerticalAlignment="Center" Spacing="5">
+          <TextBlock x:Name="Status" Classes="muted" TextWrapping="Wrap" />
+          <ProgressBar x:Name="Progress" Height="4" IsVisible="False" Minimum="0" Maximum="100" />
+        </StackPanel>
+        <WrapPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+          <Button x:Name="Retry" Classes="quiet" IsVisible="False" Click="RetryClicked" />
+          <Button x:Name="Reveal" Classes="quiet" IsVisible="False" Click="RevealClicked" />
+          <Button x:Name="Pause" Classes="quiet" IsVisible="False" Click="PauseClicked" />
+          <Button x:Name="Cancel" Classes="quiet" IsVisible="False" Click="CancelClicked" />
+        </WrapPanel>
+      </Grid>
+    </Border>
+  </Grid>
+</Window>

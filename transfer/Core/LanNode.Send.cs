@@ -13,9 +13,12 @@ public sealed partial class LanNode
     public Task SendAsync(LanPeer peer, IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
         SendBatchAsync(peer, paths, cancellationToken);
 
-    // A receiver may accept only part of an offer. Only a fully uploaded
-    // original offer is safe for the caller to remove from its send queue.
-    internal async Task<bool> SendBatchAsync(LanPeer peer, IReadOnlyList<string> paths, CancellationToken cancellationToken = default)
+    internal async Task<bool> SendBatchAsync(LanPeer peer, IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+        (await SendWithResultAsync(peer, paths, cancellationToken)).AllSent;
+
+    private TimeSpan UploadIdleTimeout { get; init; } = TimeSpan.FromMinutes(2);
+
+    internal async Task<BatchSendResult> SendWithResultAsync(LanPeer peer, IReadOnlyList<string> paths, CancellationToken cancellationToken = default)
     {
         EnsureStarted();
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
@@ -28,8 +31,12 @@ public sealed partial class LanNode
         }
         string? sessionId = null;
         bool prepareStarted = false, completed = false;
-        long sent = 0, total = 0;
-        int count = 0, completedFiles = 0;
+        long sent = 0, confirmedBytes = 0, total = 0;
+        int count = 0;
+        List<OutgoingFile> files = [];
+        HashSet<string> confirmed = [];
+        BatchSendResult Incomplete() => new(false, confirmed.Count == 0 ? null :
+            files.Where(f => !confirmed.Contains(f.Offer.Id)).Select(f => f.Path).ToArray());
         string currentName = "";
         try
         {
@@ -39,7 +46,7 @@ public sealed partial class LanNode
                 || peer.Fingerprint.Equals(Fingerprint, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("接收方地址或身份无效。");
             bool appendSha256 = peer.SupportsAppendedSha256;
-            var files = await PrepareOutgoingFilesAsync(paths, appendSha256, operation.Token);
+            files = await PrepareOutgoingFilesAsync(paths, appendSha256, operation.Token);
             total = files.Sum(f => f.Offer.Size);
             count = files.Count;
             var offers = files.ToDictionary(f => f.Offer.Id, f => f.Offer);
@@ -59,7 +66,7 @@ public sealed partial class LanNode
             {
                 completed = true;
                 SetStatus(new("send", TransferPhase.Rejected, peer.Alias, "", 0, total, count, 0, "对方拒绝接收或确认已超时。", null));
-                return false;
+                return Incomplete();
             }
             if (response.StatusCode == HttpStatusCode.Conflict) throw new IOException("对方正在传输其他文件，请稍后重试。");
             if (response.StatusCode == HttpStatusCode.Unauthorized) throw new IOException("对方启用了 PIN 验证，请关闭对方 PIN 后重试。");
@@ -67,7 +74,7 @@ public sealed partial class LanNode
             {
                 completed = true;
                 SetStatus(new("send", TransferPhase.Rejected, peer.Alias, "", 0, total, count, 0, "对方未选择接收文件。", null));
-                return false;
+                return Incomplete();
             }
             response.EnsureSuccessStatusCode();
             var accepted = await ReadResponseJsonAsync<PrepareResponse>(response, prepareTimeout.Token);
@@ -78,28 +85,30 @@ public sealed partial class LanNode
             sessionId = accepted.SessionId;
             lock (_gate) _outgoingSessionId = sessionId;
             var selected = files.Where(f => accepted.Files.ContainsKey(f.Offer.Id)).ToArray();
-            total = selected.Sum(f => f.Offer.Size);
-            count = selected.Length;
             foreach (var file in selected)
             {
                 operation.Token.ThrowIfCancellationRequested();
                 currentName = file.Offer.FileName;
                 TransferSafety.EnsureNoReparsePoints(file.Path);
                 if (new FileInfo(file.Path).Length != file.Offer.Size) throw new IOException("发送前文件已发生变化，请重新选择。");
-                SetStatus(new("send", TransferPhase.Transferring, peer.Alias, currentName, sent, total, count, completedFiles, "正在发送…", null));
+                SetStatus(new("send", TransferPhase.Transferring, peer.Alias, currentName, sent, total, count, confirmed.Count, "正在发送…", null));
                 string query = "upload?sessionId=" + Uri.EscapeDataString(sessionId) + "&fileId=" + Uri.EscapeDataString(file.Offer.Id)
                     + "&token=" + Uri.EscapeDataString(accepted.Files[file.Offer.Id]);
                 using var upload = new HttpRequestMessage(HttpMethod.Post, EndpointWithQuery(peer.Address, peer.Port, query));
                 long nextProgressTick = Environment.TickCount64 + ProgressIntervalMilliseconds;
+                // Bound connection, payload and response waits independently of the batch duration.
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
+                idle.CancelAfter(UploadIdleTimeout);
                 upload.Content = new ProgressFileContent(file.Path, file.Offer.Size, appendSha256, bytes =>
                 {
+                    idle.CancelAfter(UploadIdleTimeout);
                     sent += bytes;
                     long now = Environment.TickCount64;
                     if (now < nextProgressTick) return;
                     nextProgressTick = now + ProgressIntervalMilliseconds;
-                    SetStatus(new("send", TransferPhase.Transferring, peer.Alias, currentName, sent, total, count, completedFiles, "正在发送…", null));
-                }, operation.Token);
-                using var uploaded = await client.SendAsync(upload, HttpCompletionOption.ResponseHeadersRead, operation.Token);
+                    SetStatus(new("send", TransferPhase.Transferring, peer.Alias, currentName, sent, total, count, confirmed.Count, "正在发送…", null));
+                }, idle.Token);
+                using var uploaded = await client.SendAsync(upload, HttpCompletionOption.ResponseHeadersRead, idle.Token);
                 // The pinned receiver may end the upload before its separate authenticated cancel request arrives.
                 if (uploaded.StatusCode == HttpStatusCode.Conflict)
                 {
@@ -108,29 +117,34 @@ public sealed partial class LanNode
                 }
                 if ((int)uploaded.StatusCode == 422) throw new IOException("文件校验不一致，接收方已丢弃未完成文件。");
                 uploaded.EnsureSuccessStatusCode();
+                confirmed.Add(file.Offer.Id);
+                confirmedBytes += file.Offer.Size;
                 ReportCompletedFile(true, peer.Alias, file.Path, file.Offer.Size);
-                completedFiles++;
             }
             completed = true;
             _lastError = null;
-            SetStatus(new("send", TransferPhase.Completed, peer.Alias, currentName, sent, total, count, completedFiles, "发送完成。", null));
-            return completedFiles == files.Count;
+            bool allSent = confirmed.Count == count;
+            SetStatus(new("send", allSent ? TransferPhase.Completed : TransferPhase.PartiallyCompleted,
+                peer.Alias, currentName, confirmedBytes, total, count, confirmed.Count,
+                allSent ? "发送完成。" : $"对方已接收 {confirmed.Count}/{count} 个文件，其余文件保留在队列中。", null));
+            return allSent ? new(true, []) : Incomplete();
         }
         catch (OperationCanceledException)
         {
             SetStatus(new("send", operation.IsCancellationRequested ? TransferPhase.Cancelled : TransferPhase.Failed,
-                peer.Alias, currentName, sent, total, count, completedFiles,
-                operation.IsCancellationRequested ? "已取消发送。" : "等待接收方响应超时。", null));
+                peer.Alias, currentName, confirmedBytes, total, count, confirmed.Count,
+                operation.IsCancellationRequested ? "已取消发送。" :
+                    sessionId is null ? "等待接收方响应超时。" : "上传长时间无进展，已超时。", null));
         }
-        catch (Exception ex) when (ex is IOException or HttpRequestException or UnauthorizedAccessException or JsonException
+        catch (Exception ex) when (ex is IOException or InvalidDataException or NotSupportedException or HttpRequestException or UnauthorizedAccessException or JsonException
             or ArgumentException or OverflowException or System.Security.Authentication.AuthenticationException)
         {
             if (operation.IsCancellationRequested)
-                SetStatus(new("send", TransferPhase.Cancelled, peer.Alias, currentName, sent, total, count, completedFiles, "已取消发送。", null));
+                SetStatus(new("send", TransferPhase.Cancelled, peer.Alias, currentName, confirmedBytes, total, count, confirmed.Count, "已取消发送。", null));
             else
             {
                 _lastError = "发送失败：" + ex.Message;
-                SetStatus(new("send", TransferPhase.Failed, peer.Alias, currentName, sent, total, count, completedFiles, _lastError, null));
+                SetStatus(new("send", TransferPhase.Failed, peer.Alias, currentName, confirmedBytes, total, count, confirmed.Count, _lastError, null));
             }
         }
         finally
@@ -143,7 +157,7 @@ public sealed partial class LanNode
             }
             RaiseChanged();
         }
-        return false;
+        return Incomplete();
     }
 
     private static Uri EndpointWithQuery(string address, int port, string pathAndQuery)
@@ -262,7 +276,11 @@ public sealed partial class LanNode
                     progress(read);
                 }
                 if (copied != length) throw new IOException("文件已发生变化。");
-                if (checksum is not null) await output.WriteAsync(checksum.GetHashAndReset(), linked.Token);
+                if (checksum is not null)
+                {
+                    await output.WriteAsync(checksum.GetHashAndReset(), linked.Token);
+                    progress(0); // Trailer written. Restart the idle window without counting it as payload.
+                }
             }
             finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
         }
