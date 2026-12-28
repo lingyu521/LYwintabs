@@ -16,6 +16,7 @@ struct ShellMemory {
 using FolderId = std::unique_ptr<std::remove_pointer_t<PIDLIST_ABSOLUTE>, ShellMemory>;
 
 HRESULT ReadCurrentFolder(IShellView& view, FolderId& id);
+bool SameFolderIdentity(PCIDLIST_ABSOLUTE left, PCIDLIST_ABSOLUTE right);
 
 struct TabPalette {
     COLORREF surface;
@@ -33,8 +34,9 @@ class FolderTabs {
 public:
     bool Initialize(HWND container, HWND root, bool dark);
     ~FolderTabs();
-    void SetBrowser(IShellBrowser* browser) { browser_ = browser; }
+    void SetBrowser(IShellBrowser* browser);
     bool HasBrowser() const { return browser_ != nullptr; }
+    bool NeedsImmediateObservation() const { return pending_.has_value() || tabs_.empty(); }
     void ExpireNavigation();
     void Observe();
     void SetFont(HFONT font);
@@ -97,6 +99,9 @@ private:
     void SetHoveredControl(HWND control);
 
     Microsoft::WRL::ComPtr<IShellBrowser> browser_;
+    Microsoft::WRL::ComPtr<IShellView> observedView_;
+    Microsoft::WRL::ComPtr<IFolderView> observedFolderView_;
+    ULONGLONG observationSerial_ = 0;
     std::vector<Tab> tabs_;
     std::vector<FolderId> recentlyClosed_;
     std::optional<Navigation> pending_;

@@ -30,3 +30,5 @@ Windows preview.50 候选添加 Explorer 菜单进入与返回记录，通过有
 preview.51 将本地诊断补充到受插件管理的 Explorer 文件视图及其子窗口，复用同一 Explorer 线程已有的消息观察点，并记录能观察到的菜单准备阶段。实际卡死位置仍由实机时间与事件顺序判定。[挂接与刷新](../../explorer/FavoritesBar.cpp)
 
 GitHub preview.52 打包时省略 `DiagnosticsConfig` 参数，保留诊断 ZIP 本地导出。测试环境端点由内部候选包单独配置。[公开预发布](https://github.com/lingyu521/LYwintabs/releases/tag/v0.1.0-preview.52)
+
+Windows preview.57 将挂接日志交给有界后台队列。新增加的挂接、刷新和文件视图首次绘制耗时仅保存在本地，导出时按白名单解码为毫秒。单独的计时记录不能作为崩溃依据，也不增加上报字段。[测量范围](../diagnostics-reporting.md)

@@ -8,11 +8,21 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cstdlib>
 #include <numeric>
 #include <utility>
 
 using Microsoft::WRL::ComPtr;
+
+bool SameFolderIdentity(PCIDLIST_ABSOLUTE left, PCIDLIST_ABSOLUTE right)
+{
+    // Exact PIDL matches do not need a Shell comparison. Different encodings can still be aliases.
+    const auto bytes = ILGetSize(left);
+    if (bytes == ILGetSize(right) && std::memcmp(left, right, bytes) == 0) return true;
+    const FolderId stableRight(ILCloneFull(right));
+    return stableRight && ILIsEqual(left, stableRight.get());
+}
 
 namespace {
 
@@ -66,12 +76,10 @@ TOOLINFOW TabTool(HWND container, HWND button)
 
 } // namespace
 
-HRESULT ReadCurrentFolder(IShellView& view, FolderId& id)
+static HRESULT ReadFolderId(IFolderView& view, FolderId& id)
 {
-    ComPtr<IFolderView> folderView;
     ComPtr<IPersistFolder2> folder;
-    HRESULT result = view.QueryInterface(IID_PPV_ARGS(folderView.GetAddressOf()));
-    if (SUCCEEDED(result) && folderView) result = folderView->GetFolder(IID_PPV_ARGS(folder.GetAddressOf()));
+    HRESULT result = view.GetFolder(IID_PPV_ARGS(folder.GetAddressOf()));
     if (FAILED(result)) return result;
     if (!folder) return E_FAIL;
     PIDLIST_ABSOLUTE pidl = nullptr;
@@ -82,6 +90,23 @@ HRESULT ReadCurrentFolder(IShellView& view, FolderId& id)
     }
     id.reset(pidl);
     return S_OK;
+}
+
+HRESULT ReadCurrentFolder(IShellView& view, FolderId& id)
+{
+    ComPtr<IFolderView> folderView;
+    const HRESULT result = view.QueryInterface(IID_PPV_ARGS(folderView.GetAddressOf()));
+    if (FAILED(result)) return result;
+    return folderView ? ReadFolderId(*folderView.Get(), id) : E_FAIL;
+}
+
+void FolderTabs::SetBrowser(IShellBrowser* browser)
+{
+    if (browser_.Get() == browser) return;
+    ++observationSerial_;
+    auto oldView = std::move(observedView_);
+    auto oldFolderView = std::move(observedFolderView_);
+    browser_ = browser;
 }
 
 bool FolderTabs::Initialize(HWND container, HWND root, bool dark)
@@ -166,17 +191,36 @@ void FolderTabs::ExpireNavigation()
 
 void FolderTabs::Observe()
 {
+    const auto observation = ++observationSerial_;
     ExpireNavigation();
     const auto browser = browser_;
-    if (!browser || !IsWindow(parent_)) return;
+    if (!browser || observation != observationSerial_ || !IsWindow(parent_)) return;
     const auto serial = navigationSerial_;
+    const auto stillCurrent = [&] {
+        return observation == observationSerial_ && serial == navigationSerial_ &&
+            browser.Get() == browser_.Get() && IsWindow(parent_);
+    };
     ComPtr<IShellView> view;
+    ComPtr<IFolderView> folderView;
+    if (SUCCEEDED(browser->QueryActiveShellView(view.GetAddressOf())) && view && stillCurrent()) {
+        if (view.Get() == observedView_.Get()) folderView = observedFolderView_;
+        else view.As(&folderView);
+    }
     FolderId current;
-    const bool readable = SUCCEEDED(browser->QueryActiveShellView(view.GetAddressOf())) && view &&
-        SUCCEEDED(ReadCurrentFolder(*view.Get(), current));
+    // The same view can navigate in place. Cache the interface, never the folder identity.
+    const bool readable = folderView && stillCurrent() && SUCCEEDED(ReadFolderId(*folderView.Get(), current));
     // Shell calls can pump messages or return after the deadline, even on failure.
     ExpireNavigation();
-    if (!readable || serial != navigationSerial_ || browser.Get() != browser_.Get() || !IsWindow(parent_)) return;
+    if (!stillCurrent()) return;
+    if (!readable || view.Get() != observedView_.Get()) {
+        auto oldView = std::move(observedView_);
+        auto oldFolderView = std::move(observedFolderView_);
+        if (readable) {
+            observedView_ = view;
+            observedFolderView_ = folderView;
+        }
+    }
+    if (!readable || !stillCurrent()) return;
 
     if (tabs_.empty()) {
         if (Insert(std::move(current), 0)) Layout(width_, height_, dpi_);
@@ -184,16 +228,18 @@ void FolderTabs::Observe()
     }
     if (pending_) {
         const auto next = *pending_;
-        const bool matched = ILIsEqual(current.get(), tabs_[next.destination].folder.get());
+        const bool matched = SameFolderIdentity(current.get(), tabs_[next.destination].folder.get());
         ExpireNavigation();
-        if (!pending_ || serial != navigationSerial_ || !matched) return;
+        if (!pending_ || !stillCurrent() || !matched) return;
         pending_.reset();
         Commit(next.destination, next.action);
         return;
     }
-    auto& tab = tabs_[active_];
-    if (!ILIsEqual(current.get(), tab.folder.get())) {
+    const auto select = tabs_[active_].select;
+    if (!SameFolderIdentity(current.get(), tabs_[active_].folder.get()) && stillCurrent()) {
         auto title = FolderLabel(current.get());
+        if (!stillCurrent() || pending_ || active_ >= tabs_.size() || tabs_[active_].select != select) return;
+        auto& tab = tabs_[active_];
         tab.folder = std::move(current);
         if (title != tab.title) {
             tab.title = std::move(title);

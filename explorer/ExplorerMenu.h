@@ -13,7 +13,7 @@ inline thread_local unsigned dispatchDepth = 0;
 
 struct Trace {
     const char* event;
-    DWORD threadId;
+    DWORD code;
     SYSTEMTIME time;
     HMODULE module;
 };
@@ -22,19 +22,20 @@ inline void CALLBACK WriteTrace(PTP_CALLBACK_INSTANCE callback, void* context) n
 {
     const auto* trace = static_cast<const Trace*>(context);
     FreeLibraryWhenCallbackReturns(callback, trace->module);
-    RecordDiagnostic(DiagnosticSource::Explorer, trace->event, trace->threadId, &trace->time, 250);
+    RecordDiagnostic(DiagnosticSource::Explorer, trace->event, trace->code, &trace->time, 250);
     delete trace;
     pendingTraces.fetch_sub(1, std::memory_order_relaxed);
 }
 
-inline void QueueTrace(const char* event) noexcept
+// Event names have static lifetime. Keep all disk I/O off the Explorer thread.
+inline void QueueTrace(const char* event, DWORD code = GetCurrentThreadId()) noexcept
 {
     // The UI thread must never wait for the diagnostic file, even at menu entry.
     if (pendingTraces.fetch_add(1, std::memory_order_relaxed) >= 32) {
         pendingTraces.fetch_sub(1, std::memory_order_relaxed);
         return;
     }
-    auto* trace = new (std::nothrow) Trace{event, GetCurrentThreadId(), {}, nullptr};
+    auto* trace = new (std::nothrow) Trace{event, code, {}, nullptr};
     if (trace && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
             reinterpret_cast<LPCWSTR>(&pendingTraces), &trace->module)) {
         GetSystemTime(&trace->time);

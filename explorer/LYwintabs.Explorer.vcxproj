@@ -59,6 +59,8 @@
     <ClCompile Include="WindowsTheme.cpp" />
     <ClInclude Include="ExplorerExtension.h" />
     <ClInclude Include="ExplorerIcons.h" />
+    <ClInclude Include="ExplorerInstallInfo.h" />
+    <ClInclude Include="ExplorerPerformance.h" />
     <ClInclude Include="AddressBookmarkButton.h" />
     <ClInclude Include="ExplorerPreferences.h" />
     <ClInclude Include="ExplorerLanguage.h" />

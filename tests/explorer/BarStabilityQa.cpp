@@ -52,6 +52,51 @@
 namespace {
 DWORD fixtureAppearance = 0;
 std::array<HWND, 2> visibleViews{};
+unsigned shellQueries = 0, viewScans = 0;
+ULONGLONG fixtureTick = 0;
+bool simulateTransfer = false;
+std::atomic<bool> paused{}, retired{}, blockScan{}, blockStart{};
+std::atomic<DWORD> probeThread{}, createThread{};
+std::atomic<unsigned> probes{}, starts{}, foreground{};
+
+BOOL WINAPI FixtureEnumChildren(HWND root, WNDENUMPROC callback, LPARAM value)
+{
+    ++viewScans;
+    return EnumChildWindows(root, callback, value);
+}
+
+std::wstring FixturePlugin(HKEY scope)
+{
+    return scope == HKEY_CURRENT_USER && !retired ? ModuleImagePath(GetModuleHandleW(nullptr)) : L"";
+}
+
+void WaitWhileBlocked(const std::atomic<bool>& blocked)
+{
+    const auto stop = GetTickCount64() + 3000;
+    while (blocked && GetTickCount64() < stop) Sleep(1);
+}
+
+BOOL WINAPI FixtureEnumWindows(WNDENUMPROC, LPARAM)
+{
+    if (simulateTransfer) {
+        probeThread = GetCurrentThreadId();
+        ++probes;
+        WaitWhileBlocked(blockScan);
+    }
+    return TRUE;
+}
+
+BOOL FixtureCreateProcess(LPCWSTR path, LPWSTR args)
+{
+    if (simulateTransfer && path && wcsstr(path, TransferRelativePath)) {
+        if (args && wcsstr(args, L" --background")) {
+            createThread = GetCurrentThreadId();
+            ++starts;
+            WaitWhileBlocked(blockStart);
+        } else if (!args) ++foreground;
+    }
+    return FALSE;
+}
 
 BOOL WINAPI FixtureIsWindowVisible(HWND window)
 {
@@ -61,6 +106,7 @@ BOOL WINAPI FixtureIsWindowVisible(HWND window)
 
 HRESULT WINAPI FixtureCoCreateInstance(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID* result)
 {
+    ++shellQueries;
     *result = nullptr;
     return E_NOINTERFACE;
 }
@@ -70,13 +116,25 @@ HRESULT WINAPI FixtureCoCreateInstance(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOI
 #define ReadAppearance() (fixtureAppearance)
 #define IsWindowVisible FixtureIsWindowVisible
 #define CoCreateInstance FixtureCoCreateInstance
-#define EnumWindows(...) (TRUE)
-#define CreateProcessW(...) (FALSE)
+#define GetTickCount64() (fixtureTick ? fixtureTick : ::GetTickCount64())
+#define EnumChildWindows FixtureEnumChildren
+#define EnumWindows FixtureEnumWindows
+#define CreateProcessW(path, args, ...) FixtureCreateProcess(path, args)
+#define ExplorerInstallPending(scope) (paused.load())
+#define RegisteredExplorerPlugin FixturePlugin
+#define ReadInstallString(...) std::wstring(ExplorerClassId)
+#define TrySubmitThreadpoolCallback(...) (simulateTransfer && ::TrySubmitThreadpoolCallback(__VA_ARGS__))
 #define ShellExecuteW(...) (static_cast<HINSTANCE>(nullptr))
 #define RegSetKeyValueW(...) (ERROR_ACCESS_DENIED)
 #define RegDeleteKeyValueW(...) (ERROR_ACCESS_DENIED)
 #define MessageBoxW(...) (IDCANCEL)
 #include "FavoritesBar.cpp"
+#undef TrySubmitThreadpoolCallback
+#undef ReadInstallString
+#undef RegisteredExplorerPlugin
+#undef ExplorerInstallPending
+#undef EnumChildWindows
+#undef GetTickCount64
 #undef MessageBoxW
 #undef RegDeleteKeyValueW
 #undef RegSetKeyValueW
@@ -170,6 +228,85 @@ bool WriteBytes(const fs::path& path, std::string_view bytes)
     output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     output.close();
     return output.good();
+}
+
+void CheckIdleRefresh()
+{
+    fixtureAppearance = 0;
+    for (bool tabs : {false, true}) {
+        fixtureTick = 10000;
+        viewScans = shellQueries = 0;
+        WindowFixture w(0, tabs);
+        if (!Check(SUCCEEDED(w.Start()), "C004 attach for refresh counts")) return;
+        for (int i = 0; i < 80; ++i) {
+            fixtureTick += 125;
+            w.Refresh();
+        }
+        std::printf("INFO C004 Win%d attach + 80 ticks: view scans=%u Shell queries=%u\n",
+            tabs ? 10 : 11, viewScans, shellQueries);
+        Check(viewScans <= 11 && shellQueries <= 6, "C004 failed Shell resolution backs off, stable view reused");
+        fixtureTick += 5000;
+        const unsigned before = shellQueries;
+        ++ExplorerMenu::dispatchDepth;
+        w.Refresh();
+        --ExplorerMenu::dispatchDepth;
+        Check(shellQueries == before, "C004 defer Shell work while menu is active");
+        w.Refresh();
+        Check(shellQueries == before + 1, "C004 resume with one shared Shell query");
+    }
+    fixtureTick = 0;
+}
+
+template<class Ready>
+bool WaitForFixture(Ready ready)
+{
+    const auto stop = GetTickCount64() + 2000;
+    while (!ready() && GetTickCount64() < stop) Sleep(1);
+    return ready();
+}
+
+void CheckBackgroundTransfer()
+{
+    const DWORD ui = GetCurrentThreadId();
+    const auto idle = [] { return transferWork.load() == TransferWork::Idle; };
+    Check(idle(), "C004 queue submission failure releases guard");
+    simulateTransfer = true;
+    blockScan = true;
+    WindowFixture window(0, false);
+    Check(SUCCEEDED(window.Start()) && WaitForFixture([] { return probes != 0; }) &&
+        probeThread != ui && !idle(), "C004 host attaches while background probe is blocked");
+    for (int i = 0; i < 50; ++i) QueueTransferProbe(HKEY_CURRENT_USER);
+    window.Refresh();
+    paused = true;
+    blockScan = false;
+    Check(WaitForFixture(idle) && probes == 1 && !starts, "C004 coalesce 50 requests and respect upgrade barrier after scan");
+    paused = false;
+
+    // Replace the view in-place, with ShellWindows still unavailable.
+    blockStart = true;
+    WindowFixture replacement(1, false);
+    SetParent(replacement.view, window.root);
+    window.SetViewAvailable(false);
+    window.Refresh();
+    Check(WaitForFixture([] { return starts != 0; }) && createThread != ui && !idle(),
+        "C004 new folder rechecks transfer and creates off UI thread without Shell");
+    Check(!window.bar.Detach(), "C004 handoff cannot overtake an in-flight process create");
+    SendMessageW(window.Window(), WM_COMMAND, MAKEWPARAM(TransferCommand, BN_CLICKED), 0);
+    Check(foreground == 1, "C004 explicit activation bypasses background gate");
+    blockStart = false;
+    Check(WaitForFixture(idle) && starts == 1, "C004 failed start leaves next navigation retryable");
+    SetParent(replacement.view, replacement.root);
+    window.SetViewAvailable(true);
+    blockScan = true;
+    const unsigned before = probes;
+    window.Refresh();
+    Check(WaitForFixture([&] { return probes > before; }), "C004 next folder starts a fresh probe");
+    window.bar.Close();
+    retired = true;
+    blockScan = false;
+    Check(WaitForFixture(idle) && starts == 1, "C004 no stale create after detach and private registration change");
+    retired = false;
+    simulateTransfer = false;
 }
 
 void CheckHiddenWin11()
@@ -419,6 +556,68 @@ void CheckFolderNames(const fs::path& file)
         L"这里已有同名的书签文件夹。", "B54-F17 duplicate message is bilingual");
 }
 
+void CheckWindowDiagnostics()
+{
+    using namespace ExplorerInstallInfo;
+    const Registration user{L"current", L"0.1.0-preview.53"};
+    const Registration machine{L"shared", ExplorerVersion};
+    const auto conflict = Describe(machine.image, user, machine, true, false);
+    Check(conflict.find(L"当前窗口运行版本") != std::wstring::npos &&
+        conflict.find(user.version) != std::wstring::npos &&
+        conflict.find(machine.version) != std::wstring::npos &&
+        conflict.find(L"两种安装范围并存") != std::wstring::npos,
+        "P57 About differentiates loaded version and both installation scopes");
+    const auto stale = Describe(user.image, user, {}, true, true);
+    Check(stale.find(L"version mismatch") != std::wstring::npos,
+        "P57 About detects differing installed and running versions");
+    const auto dialog = Describe(L"test", {L"stale", L"1.0<a href='invalid'>"}, {}, false, true);
+    Check(dialog.find(L"Settings module") != std::wstring::npos &&
+        dialog.find(L"Loaded in this window") == std::wstring::npos &&
+        dialog.find(L"invalid") == std::wstring::npos,
+        "P57 About excludes registry markup and never labels tray settings as a loaded bar");
+
+    ExplorerPerformance::SlowEvent slow;
+    Check(!slow.Sample(1000, 1099) && slow.Sample(1000, 1100) == 100 &&
+        !slow.Sample(2000, 3100) && slow.Sample(6000, 6197) == 197,
+        "P57 slow refresh events have a threshold and cooldown");
+    const HWND one = reinterpret_cast<HWND>(1);
+    const HWND two = reinterpret_cast<HWND>(2);
+    ExplorerPerformance::ViewPaint paint;
+    paint.Begin(one, 1000);
+    paint.Begin(two, 1300);
+    paint.Cancel(one);
+    Check(!paint.Painted(one, 1500, true) && paint.Painted(two, 1610, true) == 310 &&
+        !paint.Painted(two, 1700, true), "P57 first paint matches the new view only once");
+    paint.Begin(one, 7000);
+    paint.Cancel(one);
+    Check(!paint.Painted(one, 7900, true), "P57 cancelled view produces no timing");
+    paint.Begin(two, 8000);
+    Check(!paint.Painted(two, 8800, false) && !paint.Painted(two, 9000, true),
+        "P57 hidden views do not produce false slow navigation samples");
+    paint.Begin(two, 9000);
+    Check(!paint.Painted(two, 70000, true), "P57 obsolete first paints are ignored");
+}
+
+void CheckTemporaryPause()
+{
+    fixtureAppearance = 0;
+    WindowFixture one(0, false);
+    WindowFixture two(1, false);
+    const RECT original = one.ViewBounds();
+    if (!Check(SUCCEEDED(one.Start()) && SUCCEEDED(two.Start()), "P57 prepare pause for two windows")) return;
+    const HWND other = two.Window();
+    EnableWindow(one.root, FALSE);
+    Check(!one.bar.PauseHere() && one.Window() && !GetPropW(one.root, SuppressedProperty),
+        "P57 busy window cannot be left suppressed");
+    EnableWindow(one.root, TRUE);
+    Check(one.bar.PauseHere() && !one.Window() && GetPropW(one.root, SuppressedProperty) == one.root,
+        "P57 paused window is detached without automatic reattachment");
+    const RECT restored = one.ViewBounds();
+    Check(EqualRect(&original, &restored) && two.Window() == other &&
+        other && !GetPropW(two.root, SuppressedProperty), "P57 pause restores native view and leaves other window active");
+    RemovePropW(one.root, SuppressedProperty);
+}
+
 void CheckViewportGeometry()
 {
     using namespace ExplorerViewport;
@@ -465,11 +664,15 @@ int main()
     if (!Check(RegisterClassW(&viewClass) != 0, "register mock file view class")) return 2;
 
     const fs::path file = fs::path(_wgetenv(L"LYWINTABS_QA_ROOT")) / L"LYwintabs" / L"favorites.json";
+    CheckIdleRefresh();
+    CheckBackgroundTransfer();
     CheckHiddenWin11();
     CheckBookmarkBinding(file);
     CheckCorruptBookmarks(file);
     CheckLockContention(file);
     CheckFolderNames(file);
     CheckViewportGeometry();
+    CheckWindowDiagnostics();
+    CheckTemporaryPause();
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

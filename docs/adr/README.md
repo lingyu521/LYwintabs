@@ -16,8 +16,11 @@
 | 0010 | [打包成功后轮换本地构建产物](0010-local-package-retention.md) | 已采用。Windows 和 macOS 各保留最近 5 个版本 |
 | 0012 | [当前用户升级时先撤下旧栏再启用新构建](0012-private-upgrade-handoff.md) | 已采用。preview.55 候选补充 0006 的当前用户覆盖升级流程，待用户实测 |
 | 0013 | [Windows 与 macOS 独立编号，联合测试记录版本配对](0013-platform-versioning.md) | 已采用。Windows preview.56 和 macOS preview.2 同批发布 |
+| 0014 | [在全用户安装前识别桌面用户的旧版](0014-install-scope-conflicts.md) | 已采用。[Windows preview.57](../releases/v0.1.0-preview.57.md)，实机待验证 |
 
 ## 版本口径
+
+Windows preview.57 的安装范围约束见 0014，窗口刷新、互传补启与本地耗时记录分别见 0001、0004、0007。
 
 书签重名规则见 0003，互传历史及偏好见 0004，传输校验与异常恢复见 0005，诊断归因见 0007，Mac 适配见 0009。下载、发布说明和兼容性见[项目说明](../../README.md#下载预览版)。
 

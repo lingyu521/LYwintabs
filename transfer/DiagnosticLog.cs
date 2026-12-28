@@ -7,7 +7,13 @@ using LYIsland.Transfer;
 namespace LYwintabs.Transfer;
 
 internal sealed record RuntimeRecord(DateTimeOffset OccurredAt, string Component, string Version, int ProcessId,
-    string Event, string Code, string? FailureStep = null, string? SystemErrorCode = null);
+    string Event, string Code, string? FailureStep = null, string? SystemErrorCode = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public uint? DurationMs => Component == "explorer" &&
+        Event is "bar_attach_ms" or "bar_refresh_ms" or "view_first_paint_ms" &&
+        uint.TryParse(Code, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint ms) ? ms : null;
+}
 
 internal static class DiagnosticLog
 {
@@ -20,6 +26,7 @@ internal static class DiagnosticLog
     private static readonly (string Component, string[] Events)[] Sources =
     [
         ("explorer", ["attach_begin", "attach_ready", "attach_failed", "attach_exception",
+            "bar_attach_ms", "bar_refresh_ms", "view_first_paint_ms",
             "file_view_context_received", "file_view_right_released",
             "native_context_begin", "native_context_returned", "tab_context_begin", "tab_context_returned",
             "bookmark_popup_begin", "bookmark_popup_returned", "bookmark_bar_context_begin", "bookmark_bar_context_returned",

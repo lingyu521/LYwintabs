@@ -7,8 +7,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <ApplicationIcon>../app/LYwintabs.ico</ApplicationIcon>
-    <Version>0.1.0-preview.56</Version>
-    <FileVersion>0.1.0.56</FileVersion>
+    <Version>0.1.0-preview.57</Version>
+    <FileVersion>0.1.0.57</FileVersion>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />

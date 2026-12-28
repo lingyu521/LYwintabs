@@ -6,21 +6,25 @@ LYwintabs 为 Windows 自带的文件资源管理器增加横向收藏栏和局�
 
 | 平台 | 版本 | 下载 | 发布说明与校验 |
 | --- | --- | --- | --- |
-| Windows 10 / 11 · x64 | 0.1.0-preview.56 | [安装包 EXE](https://github.com/lingyu521/LYwintabs/releases/download/v0.1.0-preview.56/LYwintabs-Win10-x64-0.1.0-preview.56-Setup.exe) | [发布说明](https://github.com/lingyu521/LYwintabs/releases/tag/v0.1.0-preview.56) · [SHA-256](https://github.com/lingyu521/LYwintabs/releases/download/v0.1.0-preview.56/sha256.txt) |
+| Windows 10 / 11 · x64 | 0.1.0-preview.57 | [安装包 EXE](https://github.com/lingyu521/LYwintabs/releases/download/v0.1.0-preview.57/LYwintabs-Win10-x64-0.1.0-preview.57-Setup.exe) | [发布说明](https://github.com/lingyu521/LYwintabs/releases/tag/v0.1.0-preview.57) · [SHA-256](https://github.com/lingyu521/LYwintabs/releases/download/v0.1.0-preview.57/sha256.txt) |
 | macOS 14+ · Apple 芯片 | 0.1.0-preview.2 | [arm64 ZIP](https://github.com/lingyu521/LYwintabs/releases/download/macos-v0.1.0-preview.2/LYwintabs-Transfer-macOS-0.1.0-preview.2-arm64.zip) | [发布说明](https://github.com/lingyu521/LYwintabs/releases/tag/macos-v0.1.0-preview.2) · [SHA-256](https://github.com/lingyu521/LYwintabs/releases/download/macos-v0.1.0-preview.2/SHA256SUMS.txt) |
 | macOS 14+ · Intel | 0.1.0-preview.2 | [x64 ZIP](https://github.com/lingyu521/LYwintabs/releases/download/macos-v0.1.0-preview.2/LYwintabs-Transfer-macOS-0.1.0-preview.2-x64.zip) | [发布说明](https://github.com/lingyu521/LYwintabs/releases/tag/macos-v0.1.0-preview.2) · [SHA-256](https://github.com/lingyu521/LYwintabs/releases/download/macos-v0.1.0-preview.2/SHA256SUMS.txt) |
 
 **Windows**　安装门槛为 Windows 10 1809（内部版本 17763）及以上的 x64 系统。当前用户安装可自选目录，全用户安装需要管理员权限。安装完成后插件在后台启用。通过 `Win+E`、双击文件夹或桌面快捷方式即可使用。设置中可切换简体中文和 English、调整主题、收藏栏和开机启动。
 
+**从当前用户版切换到全用户版**　请先在 Windows「设置 → 应用」中卸载当前用户版，再选择「为所有用户安装」。如果两个范围已经并存，请保留全用户版。安装器会提示冲突，不会自动卸载。[查看升级步骤](docs/releases/v0.1.0-preview.57.md#安装与升级)
+
 **macOS**　在苹果菜单的「关于本机」中确认芯片类型。解压后打开 `LYwintabs Transfer.app`，使用局域网互传时允许访问本地网络。Mac 版仅提供文件互传。两个预览包尚未使用 Developer ID 签名，也未通过 Apple 公证，macOS 可能阻止首次打开。[Mac 使用说明](transfer-macos/README.md)
 
 ### 本次更新
 
-Windows 新增批量关闭与恢复标签，改进多窗口书签操作、接收目录记忆和历史记录加载。两个平台都能在部分发送成功后保留未确认项，并在网络变化后刷新设备列表。详见 [Windows 更新记录](docs/releases/v0.1.0-preview.56.md) 和 [macOS 更新记录](docs/releases/macos-v0.1.0-preview.2.md)。
+**Windows preview.57** 减少浏览目录时的重复查询，把局域网互传的后台检查和启动移出资源管理器窗口线程。打开插件「设置 → 关于」可核对当前窗口实际加载的版本。遇到卡顿时，可以暂时停用当前窗口的插件，对比同一目录的打开速度。
+
+[Windows 更新记录](docs/releases/v0.1.0-preview.57.md) · [macOS preview.2 更新记录](docs/releases/macos-v0.1.0-preview.2.md)
 
 ### Windows 诊断与反馈
 
-重新打开资源管理器，进入 **LYwintabs 设置 → 导出诊断日志 → 保存诊断 ZIP**。也可以右键点击互传托盘图标打开设置。反馈时请附上发生时间、操作步骤和系统版本。跨端收发问题请注明两端版本及传输方向。
+先记下卡顿发生的时间和当时的操作，再到资源管理器中的 **LYwintabs 设置 → 导出诊断日志 → 保存诊断 ZIP**。也可右键点击互传托盘图标打开设置。日志包含插件挂接、刷新及新文件视图首次绘制的慢操作记录。首次绘制时文件列表可能还未加载完毕。反馈时请注明 Windows 构建号和「关于」中的运行版本，跨端收发问题请注明两端版本和传输方向。
 
 此预览包仅提供本地诊断导出。自行部署日志管理平台时，可按[诊断平台接入说明](docs/diagnostics-reporting.md)配置用户确认后逐条上报。
 
@@ -54,7 +58,7 @@ Windows 11 的新建、切换和关闭标签页使用系统原生控件。横向
 
 同一组内新建、重命名或移入书签文件夹时会检查重名。不同组可以使用相同名称，原有同名项会保留。可以在插件设置里显示或隐藏收藏栏，也可切换紧凑和加高两种高度。
 
-收藏数据按 Windows 用户保存在 `%LOCALAPPDATA%\LYwintabs\favorites.json`。
+全用户安装时，每个 Windows 账户仍有自己的书签、语言和外观设置。不同账户不会共享打开的标签页。书签保存在 `%LOCALAPPDATA%\LYwintabs\favorites.json`。
 
 ### 局域网互传
 
@@ -73,9 +77,9 @@ Windows 11 的新建、切换和关闭标签页使用系统原生控件。横向
 
 ## 兼容性
 
-Windows preview.56 和 macOS preview.2 的构建及隔离检查已完成。实机升级、Mac 首次打开和两端双向互传仍待验证。安装门槛按内部版本和架构判断。
+Windows preview.57 和 macOS preview.2 均已通过各自的构建及隔离检查。实机升级、Mac 首次打开和两端双向互传仍待验证。安装门槛按内部版本和架构判断。
 
-可选「仅为我安装」或「为所有用户安装」。前者请用普通权限运行，后者需要管理员权限并使用 Program Files。当前用户覆盖升级前先结束传输，关闭书签菜单和编辑对话框。遇到安装范围冲突、旧组件缺失或无法安全撤下旧栏时，安装器会提示处理后重试。详见[升级说明](docs/adr/0012-private-upgrade-handoff.md)。
+建议沿用原安装范围升级。当前用户版可自选目录，全用户版使用 Program Files。升级前请先结束传输，关闭互传面板、书签菜单和编辑对话框。全用户安装需要从已登录的 Windows 桌面发起，无法核对该账户时会中止。详见[当前用户升级流程](docs/adr/0012-private-upgrade-handoff.md)和[安装范围检查](docs/adr/0014-install-scope-conflicts.md)。
 
 preview.28 已在 Windows 10 22H2（19045.6456）验证静默安装、中英文双向切换、收件弹窗和卸载，双语功能在 Windows 11 待测。preview.27 的 EULA 页面已在 Windows 10 22H2 实测，原生文件夹导航和互传自动启动已在 Windows 10 22H2 和 Windows 11 25H2 验证。
 

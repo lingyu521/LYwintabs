@@ -58,6 +58,16 @@ try
     Check("menu remains in local export", json.Contains(menu.Event, StringComparison.Ordinal));
     Check("internal image identity omitted from export", !json.Contains("explorerImageTimestamp", StringComparison.OrdinalIgnoreCase));
     Check("non-PE fixture is rejected", DiagnosticReport.ReadExplorerImageTimestamp(fixture) is null);
+    var timings = new[] { "bar_attach_ms", "bar_refresh_ms", "view_first_paint_ms" };
+    File.WriteAllLines(fixture, timings.Append("unknown_ms").Select(name => FormattableString.Invariant(
+        $"{now:yyyy-MM-ddTHH:mm:ss.fff'Z'}\t{version}\t42\t{name}\t000001F4")));
+    var samples = DiagnosticLog.Read(temp.FullName);
+    Check("local timings use the event allowlist and decode ms", samples.Length == 3 &&
+        samples.All(e => e.DurationMs == 500) && menu.DurationMs is null);
+    var timingsOnly = report with { Runtime = samples };
+    Check("local timings include readable durations", JsonSerializer.Serialize(timingsOnly, DiagnosticReport.Json)
+        .Contains("\"durationMs\": 500", StringComparison.Ordinal));
+    Check("timing alone cannot be uploaded", DiagnosticUpload.ChooseEvents(timingsOnly, endpoint).Length == 0);
 }
 finally { temp.Delete(recursive: true); }
 

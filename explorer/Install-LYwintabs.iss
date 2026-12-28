@@ -1,5 +1,5 @@
 ﻿#define ProductName "LYwintabs"
-#define PackageVersion "0.1.0-preview.56"
+#define PackageVersion "0.1.0-preview.57"
 #define PluginName "LYwintabs.Explorer.dll"
 #define LauncherName "LYwintabs.Launcher.exe"
 #define HandoffName "LYwintabs.Handoff.exe"
@@ -45,7 +45,7 @@ SetupMutex=Local\LYwintabs.Setup
 AppId={code:InstallAppId}
 AppName={#ProductName}
 AppVersion={#PackageVersion}
-VersionInfoVersion=0.1.0.56
+VersionInfoVersion=0.1.0.57
 VersionInfoProductTextVersion={#PackageVersion}
 LicenseFile=..\EULA.txt
 DefaultDirName={autopf64}\LYwintabs
@@ -190,12 +190,222 @@ begin
     and (CompareText(Command, StartupCommand(Directory)) = 0);
 end;
 
+
+function CurrentProcessId(): Cardinal;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+function ProcessIdToSessionId(ProcessId: Cardinal; var SessionId: Cardinal): Integer;
+  external 'ProcessIdToSessionId@kernel32.dll stdcall';
+function DesktopShellWindow(): NativeInt;
+  external 'GetShellWindow@user32.dll stdcall';
+function WindowProcessId(Window: NativeInt; var ProcessId: Cardinal): Cardinal;
+  external 'GetWindowThreadProcessId@user32.dll stdcall';
+function OpenDesktopProcess(Access: Cardinal; InheritHandle: Integer; ProcessId: Cardinal): NativeInt;
+  external 'OpenProcess@kernel32.dll stdcall';
+function OpenDesktopToken(Process: NativeInt; Access: Cardinal; var Token: NativeInt): Integer;
+  external 'OpenProcessToken@advapi32.dll stdcall';
+function QueryTokenUser(Token: NativeInt; InfoClass: Integer; Buffer: NativeInt; Bytes: Cardinal;
+  var RequiredBytes: Cardinal): Integer;
+  external 'GetTokenInformation@advapi32.dll stdcall';
+function ReadLocalPointer(Process, Address: NativeInt; var Value: NativeInt; Bytes: NativeInt;
+  var BytesRead: NativeInt): Integer;
+  external 'ReadProcessMemory@kernel32.dll stdcall';
+function CloseDesktopHandle(Handle: NativeInt): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
+function SidToString(Sid: NativeInt; var Text: NativeInt): Integer;
+  external 'ConvertSidToStringSidW@advapi32.dll stdcall';
+function WideStringLength(Text: NativeInt): Integer;
+  external 'lstrlenW@kernel32.dll stdcall';
+function CopyWideString(Dest: String; Source: NativeInt; Count: Integer): NativeInt;
+  external 'lstrcpynW@kernel32.dll stdcall';
+function AllocateLocal(Flags: Cardinal; Bytes: NativeInt): NativeInt;
+  external 'LocalAlloc@kernel32.dll stdcall';
+function FreeLocal(Buffer: NativeInt): NativeInt;
+  external 'LocalFree@kernel32.dll stdcall';
+
+function TokenUserSid(Token: NativeInt): String;
+var
+  Buffer, Sid, Text, BytesRead: NativeInt;
+  Bytes, Written: Cardinal;
+  Chars: Integer;
+  Value: String;
+begin
+  Result := '';
+  Bytes := 0;
+  QueryTokenUser(Token, 1, 0, 0, Bytes); { TokenUser }
+  if (Bytes = 0) or (Bytes > 1024) then Exit;
+  Buffer := AllocateLocal(0, Bytes);
+  if Buffer = 0 then Exit;
+  try
+    if QueryTokenUser(Token, 1, Buffer, Bytes, Written) = 0 then Exit;
+    // The first field of TOKEN_USER is a native PSID. -1 denotes this process.
+    if (Written < SizeOf(Sid)) or
+      (ReadLocalPointer(-1, Buffer, Sid, SizeOf(Sid), BytesRead) = 0) or
+      (BytesRead <> SizeOf(Sid)) or (Sid = 0) or (SidToString(Sid, Text) = 0) then Exit;
+    try
+      Chars := WideStringLength(Text);
+      if (Chars < 5) or (Chars > 184) then Exit;
+      SetLength(Value, Chars + 1);
+      if CopyWideString(Value, Text, Chars + 1) <> 0 then begin
+        SetLength(Value, Chars);
+        Result := Value;
+      end;
+    finally
+      FreeLocal(Text);
+    end;
+  finally
+    FreeLocal(Buffer);
+  end;
+end;
+
+function SessionUserSid(): String;
+var
+  SessionId, ShellSession, ShellPid, ConfirmedPid: Cardinal;
+  ShellWindow, ShellProcess, Token: NativeInt;
+begin
+  Result := '';
+  // Use the desktop shell's identity, which survives alternate UAC credentials
+  // and does not depend on reaching a domain controller.
+  if (ProcessIdToSessionId(CurrentProcessId(), SessionId) = 0) or (SessionId = 0) then Exit;
+  ShellWindow := DesktopShellWindow();
+  if (ShellWindow = 0) or (WindowProcessId(ShellWindow, ShellPid) = 0)
+    or (ProcessIdToSessionId(ShellPid, ShellSession) = 0) or (ShellSession <> SessionId) then Exit;
+  ShellProcess := OpenDesktopProcess($1000, 0, ShellPid); { PROCESS_QUERY_LIMITED_INFORMATION }
+  if ShellProcess = 0 then Exit;
+  try
+    if OpenDesktopToken(ShellProcess, $0008, Token) = 0 then Exit; { TOKEN_QUERY }
+    try
+      if (DesktopShellWindow() <> ShellWindow) or (WindowProcessId(ShellWindow, ConfirmedPid) = 0)
+        or (ConfirmedPid <> ShellPid) then Exit;
+      Result := TokenUserSid(Token);
+    finally
+      CloseDesktopHandle(Token);
+    end;
+  finally
+    CloseDesktopHandle(ShellProcess);
+  end;
+end;
+
+function IsLocalInstalledFile(const Path, Name: String): Boolean;
+begin
+  Result := (Length(Path) > 3) and (Pos(UpperCase(Copy(Path, 1, 1)), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') > 0)
+    and (Copy(Path, 2, 2) = ':\') and (CompareText(ExtractFileName(Path), Name) = 0)
+    and (CompareText(ExpandFileName(Path), Path) = 0) and FileExists(Path);
+end;
+
+function HasPrivatePlugin(const ClassesKey: String): Boolean;
+var
+  Ids, ClassId, Dll: String;
+  Separator: Integer;
+begin
+  Result := True;
+  Ids := '{#ClassId}|' + '{#PreviousForegroundClassId}|' + '{#PreviousTransferPopupClassId}|' +
+    '{#PreviousBackgroundTransferClassId}|' + '{#PreviousPaintFixClassId}|' + '{#PreviousMacStyleClassId}|' +
+    '{#PreviousDirectoryClassId}|' + '{#PreviousLanTransferClassId}|' + '{#PreviousPluginThemeClassId}|' +
+    '{#PreviousWindowsThemeClassId}|' + '{#PreviousUnifiedCaptionClassId}|' + '{#PreviousLucideIconsClassId}|' +
+    '{#PreviousBrowserUiClassId}|' + '{#PreviousAdaptiveTabsClassId}|' + '{#PreviousBookmarkStyleClassId}|' +
+    '{#PreviousBookmarkEditClassId}|' + '{#PreviousBookmarkDragClassId}|' + '{#PreviousBookmarkClassId}|' +
+    '{#PreviousToolbarClassId}|' + '{#PreviousAutoAttachClassId}|' + '{#PreviousSettingsClassId}|' +
+    '{#PreviousLayoutClassId}|' + '{#LegacyClassId}|';
+  while Ids <> '' do begin
+    Separator := Pos('|', Ids);
+    ClassId := Copy(Ids, 1, Separator - 1);
+    Delete(Ids, 1, Separator);
+    if RegQueryStringValue(HKU, ClassesKey + '\CLSID\' + ClassId + '\InprocServer32', '', Dll)
+      and IsLocalInstalledFile(Dll, '{#PluginName}') then Exit;
+  end;
+  Result := False;
+end;
+
+procedure RememberPrivateVersion(const Version: String; var Versions: String);
+var
+  I: Integer;
+begin
+  // Display only short version tokens. Never copy arbitrary user strings to the elevated dialog or log.
+  if (Length(Version) < 1) or (Length(Version) > 40) or (Length(Versions) > 200) then Exit;
+  if Pos(Copy(Version, 1, 1), '0123456789') = 0 then Exit;
+  for I := 1 to Length(Version) do
+    if Pos(Copy(Version, I, 1), '0123456789.-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ') = 0 then Exit;
+  if Pos(', ' + Version + ', ', ', ' + Versions + ', ') <> 0 then Exit;
+  if Versions <> '' then Versions := Versions + ', ';
+  Versions := Versions + Version;
+end;
+
+function HasPrivateUninstaller(const UserSid: String; Root: Integer; var Versions: String): Boolean;
+var
+  AppIdPrefix, Key, Entry, Name, Command, FileName, Version: String;
+  Entries: TArrayOfString;
+  I, ClosingQuote: Integer;
+begin
+  Result := False;
+  AppIdPrefix := 'LYwintabs.Explorer.x64.';
+  Key := UserSid + '\Software\Microsoft\Windows\CurrentVersion\Uninstall';
+  if not RegGetSubkeyNames(Root, Key, Entries) then Exit;
+  for I := 0 to GetArrayLength(Entries) - 1 do begin
+    Entry := Key + '\' + Entries[I];
+    if ((CompareText(Entries[I], 'LYwintabs.Explorer.x64_is1') <> 0)
+      and (CompareText(Copy(Entries[I], 1, Length(AppIdPrefix)), AppIdPrefix) <> 0))
+      or not RegQueryStringValue(Root, Entry, 'DisplayName', Name)
+      or (CompareText(Name, 'LYwintabs Explorer Extension') <> 0)
+      or not RegQueryStringValue(Root, Entry, 'UninstallString', Command) then Continue;
+    // Inspect the Inno pair only; never run a command obtained from a user hive.
+    if Copy(Command, 1, 1) = '"' then begin
+      Delete(Command, 1, 1);
+      ClosingQuote := Pos('"', Command);
+      if ClosingQuote = 0 then Continue;
+      Command := Copy(Command, 1, ClosingQuote - 1);
+    end;
+    FileName := ExtractFileName(Command);
+    if (CompareText(Copy(FileName, 1, 5), 'unins') = 0)
+      and (CompareText(ExtractFileExt(FileName), '.exe') = 0)
+      and IsLocalInstalledFile(Command, FileName) and FileExists(ChangeFileExt(Command, '.dat')) then begin
+      Result := True;
+      if RegQueryStringValue(Root, Entry, 'DisplayVersion', Version) then
+        RememberPrivateVersion(Version, Versions);
+    end;
+  end;
+end;
+
+function MachineInstallScopeError(): String;
+var
+  Sid, Versions: String;
+  HasUninstaller: Boolean;
+  UserKeys: TArrayOfString;
+begin
+  Result := '';
+  if not IsAdminInstallMode then Exit;
+  Sid := SessionUserSid();
+  if (Sid = '') or not RegGetSubkeyNames(HKU, Sid, UserKeys) then begin
+    Result := '无法确认此桌面会话的用户安装状态。请从要使用 LYwintabs 的账户桌面重新运行安装程序。'#13#10
+      'Setup could not verify the desktop user''s installation. Run Setup again from that user''s desktop.';
+    Exit;
+  end;
+  Versions := '';
+  HasUninstaller := HasPrivateUninstaller(Sid, HKU64, Versions);
+  if HasPrivateUninstaller(Sid, HKU32, Versions) then HasUninstaller := True;
+  if HasUninstaller or HasPrivatePlugin(Sid + '_Classes') or HasPrivatePlugin(Sid + '\Software\Classes') then begin
+    Result := '已检测到 LYwintabs 当前用户版';
+    if Versions <> '' then Result := Result + ' (' + Versions + ')';
+    Result := Result + '。'#13#10#13#10
+      '请先在 Windows 设置的「应用」中卸载“仅为我安装”的版本，再重新运行安装程序并选择“为所有用户安装”。'#13#10
+      '已有的全用户版可以保留。安装程序不会自动卸载。'#13#10#13#10
+      'Uninstall the per-user version(s) from Apps in Windows Settings, then run Setup again and choose "Install for all users". Keep the existing all-users installation. Nothing will be removed automatically.';
+  end;
+end;
+
 function InitializeSetup(): Boolean;
 var
   Handler: String;
   Command: String;
   Dll: String;
+  ScopeError: String;
 begin
+  ScopeError := MachineInstallScopeError();
+  if ScopeError <> '' then begin
+    Log(ScopeError);
+    if not WizardSilent then MsgBox(ScopeError, mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
   Result := True;
   if RegKeyExists(HKA, '{#CommandKey}') then begin
     Result := RegQueryStringValue(HKA, '{#CommandKey}', 'ExplorerCommandHandler', Handler)
@@ -355,7 +565,11 @@ begin
   // Both scopes share the same watcher and bar markers. Never stop a machine
   // watcher or dispatch a detach when ownership cannot be established.
   Result := '无法确认旧版安装归属。请检查当前用户与全用户安装及卸载状态后重试。';
-  if RegKeyExists(HKLM, '{#ClassKey}\InprocServer32') or RegKeyExists(HKLM, '{#CommandKey}') then Exit;
+  if RegKeyExists(HKLM, '{#ClassKey}\InprocServer32') or RegKeyExists(HKLM, '{#CommandKey}') then begin
+    Result := '已检测到全用户版。请重新运行安装程序，选择“为所有用户安装”进行升级。若需改为当前用户版，请先卸载全用户版。'#13#10
+      'Choose "Install for all users" to upgrade, or uninstall the all-users version before switching to a per-user installation.';
+    Exit;
+  end;
   if PreviousPayload = '' then begin
     if RegKeyExists(HKCU, '{#CommandKey}') or RegKeyExists(HKCU, '{#ClassKey}\InprocServer32') then Exit;
   end else if not PrivateRegistrationMatches(PreviousPayload) then Exit;
@@ -406,6 +620,11 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if IsAdminInstallMode then begin
+    Result := MachineInstallScopeError();
+    if Result <> '' then begin
+      Log(Result);
+      Exit;
+    end;
     // Machine registration must never point at a user-writable installation.
     if CompareText(RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{app}'))),
       ExpandConstant('{commonpf64}\LYwintabs')) <> 0 then begin
@@ -468,13 +687,36 @@ procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
   Command: String;
   Dll: String;
+  MachineDll: String;
+  PrivateRoot: String;
   Handler: String;
   ExitCode: Integer;
   OwnsClass: Boolean;
   OwnsMenu: Boolean;
+  MachinePresent: Boolean;
 begin
   if Step <> usUninstall then
     Exit;
+  if not IsAdminInstallMode then begin
+    if IsAdmin then begin
+      Log('Private uninstall requires normal user permissions.');
+      if not UninstallSilent then
+        MsgBox('请以普通权限卸载“仅为我安装”版本。'#13#10
+          'Uninstall the per-user version without administrator elevation.', mbError, MB_OK);
+      Abort;
+    end;
+    MachinePresent := RegKeyExists(HKLM, '{#ClassKey}\InprocServer32') or RegKeyExists(HKLM, '{#CommandKey}');
+    PrivateRoot := AddBackslash(ExpandFileName(ExpandConstant('{app}')));
+    if RegQueryStringValue(HKLM, '{#ClassKey}\InprocServer32', '', MachineDll)
+      and (MachineDll <> '')
+      and (CompareText(Copy(ExpandFileName(MachineDll), 1, Length(PrivateRoot)), PrivateRoot) = 0) then begin
+      Log('Private uninstall blocked because machine registration points into its installation directory.');
+      if not UninstallSilent then
+        MsgBox('当前用户版与全用户版共用安装目录，已停止卸载。'#13#10
+          'Both scopes use this installation directory. Uninstall has stopped.', mbError, MB_OK);
+      Abort;
+    end;
+  end;
   OwnsClass := RegQueryStringValue(HKA, '{#ClassKey}\InprocServer32', '', Dll)
     and (CompareText(Dll, ExpandConstant('{#PayloadPath}\{#PluginName}')) = 0);
   OwnsMenu := OwnsClass and RegQueryStringValue(HKA, '{#CommandKey}', 'ExplorerCommandHandler', Handler)
@@ -496,7 +738,10 @@ begin
   if OwnsClass and IsAdminInstallMode then
     // Live watchers in each interactive session see the machine pending flag.
     Sleep(1300);
-  if OwnsClass and not IsAdminInstallMode then begin
+  if OwnsClass and not IsAdminInstallMode and MachinePresent then
+    // The watcher and Explorer window markers are shared within the session.
+    Log('Skipping session-wide detach for private uninstall while machine registration exists.');
+  if OwnsClass and not IsAdminInstallMode and not MachinePresent then begin
     ExitCode := 0;
     if not Exec(ExpandConstant('{#PayloadPath}\{#LauncherName}'), '--detach', '', SW_HIDE,
       ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin

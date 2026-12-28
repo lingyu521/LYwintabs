@@ -1,7 +1,9 @@
 #include "ExplorerExtension.h"
 #include "InstallScope.h"
+#include "ExplorerInstallInfo.h"
 #include "ExplorerLanguage.h"
 #include "ExplorerMenu.h"
+#include "ExplorerPerformance.h"
 #include "ExplorerIcons.h"
 #include "ExplorerPreferences.h"
 #include "ExplorerViewport.h"
@@ -81,6 +83,7 @@ struct ExplorerSettings {
     bool syncWindowsDark;
     UiLanguage language;
     bool bookmarksChanged = false;
+    bool inExplorer = false;
 };
 
 std::wstring StartupCommand(HMODULE dll)
@@ -142,6 +145,67 @@ bool RequestTransferWindow(const std::wstring& path, bool activate)
         return !target.posted;
     }, reinterpret_cast<LPARAM>(&request));
     return request.posted;
+}
+
+// One request per loaded build, not per window. AttachFavoritesBar pins this
+// image before Start. The worker owns no HWND, bar pointer or apartment object.
+enum class TransferWork { Idle, Probing, Starting };
+std::atomic<TransferWork> transferWork{TransferWork::Idle};
+
+bool TransferRegistrationMatches(HKEY scope, const std::wstring& image, bool background)
+{
+    return !ExplorerInstallPending(scope) && SameInstallPath(image, RegisteredExplorerPlugin(scope)) &&
+        (!background || !lstrcmpiW(ReadInstallString(scope, ExplorerCommandKey, L"ExplorerCommandHandler").c_str(),
+            ExplorerClassId));
+}
+
+bool LaunchTransfer(HKEY scope, bool background)
+{
+    HMODULE dll = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(ExplorerClassId), &dll)) return false;
+    const auto image = ModuleImagePath(dll);
+    if (!TransferRegistrationMatches(scope, image, background)) return true; // Retired or paused.
+    const auto helper = CodeBeside(image, TransferRelativePath);
+    if (helper.empty()) return false;
+    if (RequestTransferWindow(helper, !background)) return true;
+
+    // Serialize background creates through transferWork. Recheck both scopes
+    // after the potentially slow process scan, while handoff treats us as busy.
+    static ULONGLONG nextBackgroundStart = 0;
+    std::wstring command;
+    if (background) {
+        if (GetTickCount64() < nextBackgroundStart) return true;
+        command = L"\"" + helper + L"\" --background";
+        transferWork = TransferWork::Starting;
+    }
+    if (!TransferRegistrationMatches(scope, image, background)) return true;
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(helper.c_str(), command.empty() ? nullptr : command.data(), nullptr, nullptr,
+            FALSE, 0, nullptr, nullptr, &startup, &process)) return false;
+    if (background) nextBackgroundStart = GetTickCount64() + 1000;
+    else AllowSetForegroundWindow(process.dwProcessId);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+}
+
+void CALLBACK ProbeTransfer(PTP_CALLBACK_INSTANCE, void* context) noexcept
+{
+    try {
+        LaunchTransfer(static_cast<HKEY>(context), true);
+    } catch (...) {
+        // A best-effort startup must not propagate exceptions into Explorer.
+    }
+    transferWork = TransferWork::Idle;
+}
+
+void QueueTransferProbe(HKEY scope) noexcept
+{
+    auto idle = TransferWork::Idle;
+    if (!transferWork.compare_exchange_strong(idle, TransferWork::Probing)) return;
+    if (!TrySubmitThreadpoolCallback(ProbeTransfer, scope, nullptr)) transferWork = TransferWork::Idle;
 }
 
 UINT AppearanceChangedMessage()
@@ -311,7 +375,7 @@ ExplorerView FindExplorerView(HWND root, HWND view)
 {
     ComPtr<IShellWindows> windows;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
-            IID_PPV_ARGS(windows.GetAddressOf())))) return {};
+            IID_PPV_ARGS(windows.GetAddressOf()))) || !windows) return {};
     long count = 0;
     if (FAILED(windows->get_Count(&count))) return {};
     for (long index = 0; index < count; ++index) {
@@ -327,8 +391,8 @@ ExplorerView FindExplorerView(HWND root, HWND view)
             GetAncestor(reinterpret_cast<HWND>(browserWindow), GA_ROOT) != root) continue;
         ComPtr<IServiceProvider> provider;
         if (FAILED(dispatch.As(&provider)) ||
-            FAILED(provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(candidate.browser.GetAddressOf()))) ||
-            FAILED(candidate.browser->QueryActiveShellView(candidate.shellView.GetAddressOf()))) continue;
+            FAILED(provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(candidate.browser.GetAddressOf()))) || !candidate.browser ||
+            FAILED(candidate.browser->QueryActiveShellView(candidate.shellView.GetAddressOf())) || !candidate.shellView) continue;
         HWND candidateWindow = nullptr;
         if (SUCCEEDED(candidate.shellView->GetWindow(&candidateWindow)) && candidateWindow == view) return candidate;
     }
@@ -527,7 +591,7 @@ HRESULT CALLBACK AboutNotification(HWND dialog, UINT notification, WPARAM, LPARA
     return S_OK;
 }
 
-void ShowAbout(HWND owner)
+void ShowAbout(HWND owner, bool inExplorer)
 {
     wchar_t title[96]{};
     swprintf_s(title, L"LYwintabs %ls", ExplorerVersion);
@@ -561,7 +625,9 @@ void ShowAbout(HWND owner)
     dialog.dwCommonButtons = TDCBF_OK_BUTTON;
     dialog.pszWindowTitle = ExplorerText(L"关于 LYwintabs", language);
     dialog.pszMainInstruction = title;
-    const auto content = std::wstring(description) + author +
+    const auto versions = ExplorerInstallInfo::Describe(ModuleImagePath(plugin),
+        ExplorerInstallInfo::Read(HKEY_CURRENT_USER), ExplorerInstallInfo::Read(HKEY_LOCAL_MACHINE), inExplorer, english);
+    const auto content = versions + L"\n\n" + description + author +
         L"<a href=\"" + AboutEmail + L"\">270350257@qq.com</a>";
     const auto details = std::wstring(credits) + L"\n\n<a href=\"" + AboutProtocol + L"\">" +
         ExplorerText(L"LocalSend 协议规范", language) + L"</a>\n<a href=\"" + AboutNoticeLink + L"\">" +
@@ -588,7 +654,7 @@ void ShowAbout(HWND owner)
         if (!entry) entry = GetProcAddress(controls, MAKEINTRESOURCEA(345));
         if (entry && SUCCEEDED(std::bit_cast<decltype(&TaskDialogIndirect)>(entry)(&dialog, nullptr, nullptr, nullptr))) return;
     }
-    const auto text = std::wstring(title) + L"\n\n" + description + author + L"270350257@qq.com\n\n" + credits +
+    const auto text = std::wstring(title) + L"\n\n" + versions + L"\n\n" + description + author + L"270350257@qq.com\n\n" + credits +
         L"\n\n" + AboutProtocol + L"\n" + (noticePath.empty() ? L"THIRD-PARTY-NOTICES.md" : noticePath.c_str());
     MessageBoxW(owner, text.c_str(), dialog.pszWindowTitle, MB_OK | MB_ICONINFORMATION);
 }
@@ -646,6 +712,7 @@ INT_PTR CALLBACK AppearanceDialog(HWND dialog, UINT message, WPARAM wParam, LPAR
         EnableWindow(GetDlgItem(dialog, IDC_SHOW_FOLDER_TITLE), settings.useTabs);
         EnableWindow(GetDlgItem(dialog, IDC_HIDE_QUICK_ACCESS_TOOLBAR), settings.useTabs);
         EnableWindow(GetDlgItem(dialog, IDC_START_WITH_WINDOWS), settings.canSetStartup);
+        if (!settings.inExplorer) ShowWindow(GetDlgItem(dialog, IDC_PAUSE_WINDOW), SW_HIDE);
         if (!settings.offerBookmarkAdd) ShowWindow(GetDlgItem(dialog, IDC_ADD_BOOKMARK_FROM_SETTINGS), SW_HIDE);
         return TRUE;
     }
@@ -664,8 +731,14 @@ INT_PTR CALLBACK AppearanceDialog(HWND dialog, UINT message, WPARAM wParam, LPAR
         settings.bookmarksChanged |= ShowBookmarkManager(dialog, instance, *settings.store);
         return TRUE;
     }
+    if (LOWORD(wParam) == IDC_PAUSE_WINDOW && settings.inExplorer) {
+        const auto question = ExplorerText(L"仅在当前窗口暂时停用 LYwintabs？\n\n将移除插件栏，保留当前文件夹。其他窗口、书签和互传不受影响。Windows 10 的插件标签和关闭记录会清空。\n\n重新打开窗口，或右键点击文件区空白处，选择「LYwintabs 收藏栏」即可恢复。");
+        if (MessageBoxW(dialog, question, L"LYwintabs", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
+            EndDialog(dialog, IDC_PAUSE_WINDOW);
+        return TRUE;
+    }
     if (LOWORD(wParam) == IDC_ABOUT) {
-        try { ShowAbout(dialog); } catch (...) { MessageBeep(MB_ICONWARNING); }
+        try { ShowAbout(dialog, settings.inExplorer); } catch (...) { MessageBeep(MB_ICONWARNING); }
         return TRUE;
     }
     if (LOWORD(wParam) == IDC_EXPORT_DIAGNOSTICS) {
@@ -712,7 +785,7 @@ SettingsChanges ShowSettingsDialog(HMODULE dll, HWND owner, const Favorites& sto
     const bool syncWindowsDark = HasWindowsThemeRestorePoint();
     const UiLanguage language = ReadUiLanguage();
     ExplorerSettings selected{appearance, startup, shared || (!command.empty() && (startup || read == ERROR_FILE_NOT_FOUND)),
-        useTabs, &store, offerBookmarkAdd, syncWindowsDark, language};
+        useTabs, &store, offerBookmarkAdd, syncWindowsDark, language, false, owner != nullptr};
     const auto result = DialogBoxParamW(dll, MAKEINTRESOURCEW(IDD_EXPLORER_SETTINGS), owner, AppearanceDialog,
         reinterpret_cast<LPARAM>(&selected));
     SettingsChanges changes{result, appearance, false, selected.bookmarksChanged};
@@ -804,7 +877,7 @@ public:
         const bool hiddenHost = !useTabs_ && (appearance_ & HideBookmarks) && view_;
         if (!bar_ || !(topBandsHeight_ || viewSlot_.applied || hiddenHost)) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
         WatchViewCreation();
-        if (!watchedFolder_) OpenTransfer(true);
+        QueueTransferProbe(InstallScope());
         return S_OK;
     }
 
@@ -815,11 +888,20 @@ private:
     {
         GUITHREADINFO gui{sizeof(gui)};
         constexpr DWORD busy = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE;
-        if (detaching_ || !IsWindowEnabled(root_) ||
+        if (detaching_ || transferWork == TransferWork::Starting || !IsWindowEnabled(root_) ||
             (GetGUIThreadInfo(GetCurrentThreadId(), &gui) && (gui.flags & busy))) return false;
         detaching_ = true;
         if (quickAccess_.Restore() && SetNativeCaptionHidden(false) && RestoreTopBands() && DestroyWindow(bar_)) return true;
         detaching_ = false;
+        return false;
+    }
+
+    bool PauseHere()
+    {
+        if (!bar_ || GetPropW(root_, BarProperty) != bar_ || !SetPropW(root_, SuppressedProperty, root_))
+            return false;
+        if (Detach()) return true;
+        RemovePropW(root_, SuppressedProperty);
         return false;
     }
 
@@ -841,6 +923,10 @@ private:
         const ComPtr<FavoritesBar> bar(reinterpret_cast<FavoritesBar*>(context));
         if (message == WM_NCDESTROY) RemoveWindowSubclass(window, FrameProc, 1);
         const LRESULT result = DefSubclassProc(window, message, wParam, lParam);
+        if (message == WM_SETTEXT) bar->nextTabObservation_ = 0;
+        if (message == WM_SETTEXT && bar->watchedFolder_) {
+            bar->nextTransferFolderCheck_ = std::min(bar->nextTransferFolderCheck_, GetTickCount64() + 375);
+        }
         if (message == WM_THEMECHANGED || message == WM_SETTINGCHANGE || message == WM_SYSCOLORCHANGE ||
             message == WM_DWMCOLORIZATIONCOLORCHANGED) {
             bar->RefreshWindowsColors();
@@ -913,6 +999,11 @@ private:
         const auto changes = ShowSettingsDialog(dll, root_, store_, appearance_, useTabs_, !addressStar_.IsVisible());
         if (changes.bookmarksChanged) BookmarksEdited();
         if (!bar_) return;
+        if (changes.action == IDC_PAUSE_WINDOW) {
+            if (!PauseHere())
+                MessageBoxW(root_, ExplorerText(L"当前窗口正忙，请稍后重试。"), L"LYwintabs", MB_OK | MB_ICONWARNING);
+            return;
+        }
         if (changes.action == IDC_ADD_BOOKMARK_FROM_SETTINGS) AddCurrentFavorite();
         if (changes.colorsChanged) RefreshWindowsColors();
         if (changes.languageChanged) ApplyLanguage();
@@ -1068,7 +1159,9 @@ private:
                     bar->nextBookmarkRetry_ = 0;
                     bar->ReloadBookmarks();
                 }
+                const auto started = GetTickCount64();
                 bar->Refresh();
+                bar->refreshTiming_.Report("bar_refresh_ms", started);
                 return 0;
             }
             if (message == WM_DPICHANGED_AFTERPARENT) bar->QueueLayout();
@@ -1136,7 +1229,11 @@ private:
                 if (bar && GetWindowSubclass(bar, BarProc, 1, &context)) {
                     const ComPtr<FavoritesBar> owner(reinterpret_cast<FavoritesBar*>(context));
                     if (contextInput) owner->ObserveFileViewContext(message);
-                    else if (!showing || !owner->useTabs_) owner->WatchNewView(message.hwnd);
+                    else if (!showing || !owner->useTabs_) {
+                        owner->WatchNewView(message.hwnd);
+                        if (message.message == WM_CREATE && owner->pendingView_ == message.hwnd)
+                            owner->firstPaint_.Begin(message.hwnd, GetTickCount64());
+                    }
                 }
             }
         }
@@ -1181,12 +1278,22 @@ private:
         UINT_PTR, DWORD_PTR context)
     {
         if (message == WM_CONTEXTMENU) return ExplorerMenu::ForwardNativeContextMenu(window, wParam, lParam);
+        if (message == WM_PAINT) {
+            auto* owner = reinterpret_cast<FavoritesBar*>(context);
+            if (owner->firstPaint_.Pending(window)) {
+                const auto elapsed = owner->firstPaint_.Painted(window, GetTickCount64(), IsWindowVisible(window) != FALSE);
+                if (elapsed) ExplorerMenu::QueueTrace("view_first_paint_ms", elapsed);
+            }
+        }
         if (message != WM_NCDESTROY && message != WM_WINDOWPOSCHANGING && message != WM_WINDOWPOSCHANGED)
             return DefSubclassProc(window, message, wParam, lParam);
         const ComPtr<FavoritesBar> bar(reinterpret_cast<FavoritesBar*>(context));
         if (message == WM_NCDESTROY) {
+            bar->firstPaint_.Cancel(window);
             if (bar->view_ == window) {
                 bar->view_ = nullptr;
+                bar->lastTransferView_ = nullptr;
+                bar->watchedShellView_.Reset();
                 bar->viewSlot_ = {};
                 bar->tabs_.SetBrowser(nullptr);
             }
@@ -1202,6 +1309,7 @@ private:
                 bar->ReserveBeforePlacement(window, *reinterpret_cast<WINDOWPOS*>(lParam));
             if (message == WM_WINDOWPOSCHANGED && lParam) {
                 const auto flags = reinterpret_cast<const WINDOWPOS*>(lParam)->flags;
+                if (flags & SWP_HIDEWINDOW) bar->firstPaint_.Cancel(window);
                 if ((flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) ||
                     (flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)) {
                     if (!bar->useTabs_ && !(flags & SWP_HIDEWINDOW))
@@ -1215,6 +1323,7 @@ private:
 
     void WatchNewView(HWND window)
     {
+        nextViewScan_ = 0;
         if (!bar_ || detaching_ || !reservedHeight_ || window == view_ || window == pendingView_ ||
             !ClassIs(window, L"SHELLDLL_DefView") || GetAncestor(window, GA_ROOT) != root_ ||
             GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) return;
@@ -1300,6 +1409,7 @@ private:
         watchedShellView_.Reset();
         const HWND view = std::exchange(view_, nullptr);
         if (!view) return;
+        firstPaint_.Cancel(view);
         tabs_.SetBrowser(nullptr);
         RemoveWindowSubclass(view, ViewProc, 1);
         RestoreViewSize(view, viewSlot_);
@@ -1309,6 +1419,7 @@ private:
     {
         const HWND view = std::exchange(pendingView_, nullptr);
         if (!view) return;
+        firstPaint_.Cancel(view);
         RemoveWindowSubclass(view, ViewProc, 1);
         RestoreViewSize(view, pendingSlot_);
     }
@@ -1323,17 +1434,58 @@ private:
 
     int Scale(int dip) const { return MulDiv(dip, dpi_, 96); }
 
-    void CheckTransferFolder()
+    void RefreshShell()
     {
-        const ULONGLONG now = GetTickCount64();
-        if (now < nextTransferFolderCheck_) return;
-        nextTransferFolderCheck_ = now + 500;
-        if (!watchedShellView_) watchedShellView_ = FindExplorerView(root_, view_).shellView;
+        const HWND view = view_;
+        const auto now = GetTickCount64();
+        const bool ribbon = useTabs_ && quickAccessAttempts_ < QuickAccessMaxAttempts && now >= nextQuickAccessAttempt_;
+        const bool needBrowser = useTabs_ && !tabs_.HasBrowser();
+        const bool sample = now >= nextTransferFolderCheck_;
+        // A single ShellWindows walk serves tabs, ribbon and same-HWND navigation.
+        // Do not keep enumerating at layout frequency when Shell is unavailable.
+        if (now >= nextShellLookup_ && (needBrowser || ribbon || (sample && !watchedShellView_))) {
+            if (ribbon) {
+                ++quickAccessAttempts_;
+                nextQuickAccessAttempt_ = now + 600;
+            }
+            const auto explorer = FindExplorerView(root_, view);
+            if (view != view_ || !bar_ || detaching_) return;
+            if (!explorer.shellView) {
+                nextShellLookup_ = GetTickCount64() + shellRetryDelay_;
+                shellRetryDelay_ = std::min<DWORD>(shellRetryDelay_ * 2, 4000);
+            } else {
+                shellRetryDelay_ = 500;
+                watchedShellView_ = explorer.shellView;
+                if (needBrowser) tabs_.SetBrowser(explorer.browser.Get());
+                if (ribbon && quickAccess_.Apply(RibbonProperties(explorer), (appearance_ & ShowQuickAccessToolbar) != 0))
+                    quickAccessAttempts_ = QuickAccessMaxAttempts;
+            }
+        }
+        if (view != view_ || !bar_ || detaching_) return;
+        // Track pending navigation at full speed. Stable tab views can reuse
+        // their identity between title changes and a slower fallback sample.
+        if (useTabs_ && tabs_.HasBrowser() &&
+                (now >= nextTabObservation_ || tabs_.NeedsImmediateObservation())) {
+            nextTabObservation_ = now + 500;
+            tabs_.Observe();
+        }
+        if (!sample || !watchedShellView_ || view != view_ || !bar_ || detaching_) return;
+
+        // View replacement already requested a probe. A slower PIDL comparison
+        // covers navigation inside a reused view, including identical captions.
+        const auto shell = watchedShellView_;
         FolderId current;
-        if (!watchedShellView_ || FAILED(ReadCurrentFolder(*watchedShellView_.Get(), current))) return;
-        if (watchedFolder_ && ILIsEqual(watchedFolder_.get(), current.get())) return;
+        const HRESULT read = ReadCurrentFolder(*shell.Get(), current);
+        if (view != view_ || !bar_ || detaching_) return;
+        nextTransferFolderCheck_ = GetTickCount64() + 3000;
+        if (FAILED(read)) {
+            watchedShellView_.Reset();
+            return;
+        }
+        const bool changed = watchedFolder_ && !SameFolderIdentity(current.get(), watchedFolder_.get());
+        if (view != view_ || !bar_ || detaching_ || shell.Get() != watchedShellView_.Get()) return;
+        if (changed) QueueTransferProbe(InstallScope());
         watchedFolder_ = std::move(current);
-        OpenTransfer(true);
     }
 
     struct NativeBand {
@@ -1521,11 +1673,28 @@ private:
             Close();
             return;
         }
-        const HWND active = ActiveView(root_);
+        // During normal layout the subclass already tracks the visible view.
+        // Still rescan periodically if Shell bypasses the creation/show hook.
+        const auto tick = GetTickCount64();
+        HWND active = view_;
+        if (!view_ || pendingView_ || tick >= nextViewScan_ || !IsWindowVisible(view_) ||
+            IsIconic(root_) || GetAncestor(view_, GA_ROOT) != root_) {
+            active = ActiveView(root_);
+            nextViewScan_ = tick + 1000;
+        }
         if (active != view_) {
             DetachView();
             if (active && SetWindowSubclass(active, ViewProc, 1, reinterpret_cast<DWORD_PTR>(this))) {
                 view_ = active;
+                nextShellLookup_ = 0;
+                nextTabObservation_ = 0;
+                shellRetryDelay_ = 500;
+                nextTransferFolderCheck_ = tick + 500;
+                if (active != lastTransferView_) {
+                    lastTransferView_ = active;
+                    watchedFolder_.reset();
+                    if (!initial) QueueTransferProbe(InstallScope());
+                }
                 if (active == pendingView_) {
                     pendingView_ = nullptr;
                     viewSlot_ = std::exchange(pendingSlot_, {});
@@ -1546,7 +1715,6 @@ private:
             return;
         }
         viewMissingSince_ = 0;
-        CheckTransferFolder();
 
         const UINT dpi = GetDpiForWindow(root_);
         if (dpi && dpi != dpi_) {
@@ -1605,22 +1773,7 @@ private:
             buttonsTop_ = inlineTabsHeight;
             InvalidateRect(bar_, nullptr, FALSE);
         }
-        if (useTabs_) {
-            const ULONGLONG now = GetTickCount64();
-            const bool updateQuickAccess = quickAccessAttempts_ < QuickAccessMaxAttempts && now >= nextQuickAccessAttempt_;
-            if (!tabs_.HasBrowser() || updateQuickAccess) {
-                if (updateQuickAccess) {
-                    ++quickAccessAttempts_;
-                    nextQuickAccessAttempt_ = now + 600;
-                }
-                const auto explorer = FindExplorerView(root_, view_);
-                if (!tabs_.HasBrowser()) tabs_.SetBrowser(explorer.browser.Get());
-                if (updateQuickAccess && quickAccess_.Apply(RibbonProperties(explorer), (appearance_ & ShowQuickAccessToolbar) != 0)) {
-                    quickAccessAttempts_ = QuickAccessMaxAttempts;
-                }
-            }
-            tabs_.Observe();
-        }
+        if (bar_ && view_ && !detaching_) RefreshShell();
     }
 
     bool LayoutTabStrip(int width, int height)
@@ -2354,51 +2507,14 @@ private:
         return true;
     }
 
-    void OpenTransfer(bool background = false) const
+    HKEY InstallScope() const noexcept
     {
-        const HKEY scope = sharedPlugin_.empty() ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
-        if (ExplorerInstallPending(scope) || (!sharedPlugin_.empty() &&
-            !SameInstallPath(sharedPlugin_, RegisteredExplorerPlugin(HKEY_LOCAL_MACHINE)))) return;
-        if (background) {
-            wchar_t current[64]{};
-            DWORD bytes = sizeof(current);
-            if (RegGetValueW(scope, ExplorerCommandKey, L"ExplorerCommandHandler",
-                    RRF_RT_REG_SZ, nullptr, current, &bytes) != ERROR_SUCCESS ||
-                lstrcmpiW(current, ExplorerClassId) != 0) return;
-        }
-        HMODULE dll = nullptr;
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(ExplorerClassId), &dll)) {
-            std::wstring helper(32768, L'\0');
-            const DWORD length = GetModuleFileNameW(dll, helper.data(), static_cast<DWORD>(helper.size()));
-            if (length && length < helper.size()) {
-                helper.resize(length);
-                const auto separator = helper.find_last_of(L"\\/");
-                if (separator != std::wstring::npos) {
-                    helper.replace(separator + 1, std::wstring::npos, TransferRelativePath);
-                    if (RequestTransferWindow(helper, !background)) return;
-                    if (background) {
-                        static std::atomic<ULONGLONG> lastStart = 0;
-                        const ULONGLONG now = GetTickCount64();
-                        auto previous = lastStart.load(std::memory_order_relaxed);
-                        if ((previous && now - previous < 1000) ||
-                            !lastStart.compare_exchange_strong(previous, now, std::memory_order_relaxed)) return;
-                    }
-                    std::wstring command;
-                    if (background) command = L"\"" + helper + L"\" --background";
-                    STARTUPINFOW startup{sizeof(startup)};
-                    PROCESS_INFORMATION process{};
-                    if (CreateProcessW(helper.c_str(), command.empty() ? nullptr : command.data(), nullptr, nullptr,
-                        FALSE, 0, nullptr, nullptr, &startup, &process)) {
-                        if (!background) AllowSetForegroundWindow(process.dwProcessId);
-                        CloseHandle(process.hThread);
-                        CloseHandle(process.hProcess);
-                        return;
-                    }
-                }
-            }
-        }
-        if (!background)
+        return sharedPlugin_.empty() ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
+    }
+
+    void OpenTransfer() const
+    {
+        if (!LaunchTransfer(InstallScope(), false))
             MessageBoxW(root_, ExplorerText(L"无法打开局域网互传。请重新运行 LYwintabs 安装包以修复组件。"), L"LYwintabs", MB_OK | MB_ICONERROR);
     }
 
@@ -2432,6 +2548,11 @@ private:
     HWND addBookmark_ = nullptr;
     HWND view_ = nullptr;
     HWND pendingView_ = nullptr;
+    ULONGLONG nextViewScan_ = 0;
+    ULONGLONG nextShellLookup_ = 0;
+    ULONGLONG nextTabObservation_ = 0;
+    DWORD shellRetryDelay_ = 500;
+    HWND lastTransferView_ = nullptr;
     ComPtr<IShellView> watchedShellView_;
     FolderId watchedFolder_;
     ULONGLONG nextTransferFolderCheck_ = 0;
@@ -2440,6 +2561,8 @@ private:
     HWND tooltip_ = nullptr;
     ViewSlot viewSlot_{};
     ViewSlot pendingSlot_{};
+    ExplorerPerformance::SlowEvent refreshTiming_;
+    ExplorerPerformance::ViewPaint firstPaint_;
     std::array<NativeBand, 3> topBands_{};
     LONG nativeRibbonTop_ = 0;
     LONG nativeBodyBottomGap_ = 0;
@@ -2503,7 +2626,11 @@ HRESULT AttachFavoritesBar(HWND root)
     HMODULE image = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             BarProperty, &image)) return HRESULT_FROM_WIN32(GetLastError());
-    const bool shared = SameInstallPath(ModuleImagePath(image), RegisteredExplorerPlugin(HKEY_LOCAL_MACHINE));
+    const auto loaded = ModuleImagePath(image);
+    const bool shared = SameInstallPath(loaded, RegisteredExplorerPlugin(HKEY_LOCAL_MACHINE));
+    // A cached COM factory may still point at a build from a previous installation.
+    if (!shared && !SameInstallPath(loaded, RegisteredExplorerPlugin(HKEY_CURRENT_USER)))
+        return HRESULT_FROM_WIN32(ERROR_INSTALL_NOTUSED);
     if (ExplorerInstallPending(shared ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER)) return HRESULT_FROM_WIN32(ERROR_BUSY);
     // The hook's DLL can differ from the COM server already cached for this CLSID.
     // Keep this exact image mapped while Explorer can dispatch its window callbacks.
@@ -2519,14 +2646,15 @@ HRESULT AttachFavoritesBar(HWND root)
     bar.Attach(new (std::nothrow) FavoritesBar(root, UsesPluginTabs()));
     if (!bar) return E_OUTOFMEMORY;
     try {
-        RecordDiagnostic(DiagnosticSource::Explorer, "attach_begin");
+        ExplorerMenu::QueueTrace("attach_begin", 0);
+        const auto startTick = GetTickCount64();
         const HRESULT started = bar->Start(callbacks);
-        RecordDiagnostic(DiagnosticSource::Explorer, FAILED(started) ? "attach_failed" : "attach_ready",
-            static_cast<DWORD>(started));
+        ExplorerPerformance::SlowEvent{}.Report("bar_attach_ms", startTick);
+        ExplorerMenu::QueueTrace(FAILED(started) ? "attach_failed" : "attach_ready", static_cast<DWORD>(started));
         if (FAILED(started)) bar->Close();
         return started;
     } catch (...) {
-        RecordDiagnostic(DiagnosticSource::Explorer, "attach_exception", static_cast<DWORD>(E_UNEXPECTED));
+        ExplorerMenu::QueueTrace("attach_exception", static_cast<DWORD>(E_UNEXPECTED));
         bar->Close();
         throw;
     }

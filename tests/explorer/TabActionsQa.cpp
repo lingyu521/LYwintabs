@@ -11,14 +11,31 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 
 #define private public
 #include "FolderTabs.h"
 #undef private
 
 BOOL WINAPI FixtureTrackPopupMenu(HMENU, UINT, int, int, int, HWND, const RECT*);
+unsigned shellComparisons = 0;
+unsigned labelReads = 0;
+BOOL WINAPI FixtureEqual(PCIDLIST_ABSOLUTE left, PCIDLIST_ABSOLUTE right)
+{
+    ++shellComparisons;
+    return ILIsEqual(left, right);
+}
+HRESULT WINAPI FixtureLabel(PCIDLIST_ABSOLUTE folder, SIGDN kind, PWSTR* text)
+{
+    ++labelReads;
+    return SHGetNameFromIDList(folder, kind, text);
+}
 #define TrackPopupMenu FixtureTrackPopupMenu
+#define ILIsEqual FixtureEqual
+#define SHGetNameFromIDList FixtureLabel
 #include "FolderTabs.cpp"
+#undef SHGetNameFromIDList
+#undef ILIsEqual
 #undef TrackPopupMenu
 
 using Microsoft::WRL::ClassicCom;
@@ -29,11 +46,22 @@ using Microsoft::WRL::RuntimeClassFlags;
 class FixtureView final : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IShellView, IFolderView, IPersistFolder2> {
 public:
     FolderId current;
+    unsigned folderViewQueries = 0;
+    unsigned folderReads = 0;
+    std::function<void()> duringFolderRead;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) override
+    {
+        if (iid == __uuidof(IFolderView)) ++folderViewQueries;
+        return RuntimeClass::QueryInterface(iid, result);
+    }
 
     HRESULT STDMETHODCALLTYPE GetFolder(REFIID id, void** result) override { return QueryInterface(id, result); }
     HRESULT STDMETHODCALLTYPE GetCurFolder(PIDLIST_ABSOLUTE* result) override
     {
+        ++folderReads;
         *result = ILCloneFull(current.get());
+        if (auto callback = std::move(duringFolderRead)) callback();
         return *result ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -217,6 +245,65 @@ void CheckExpiredBatchClose(bool lateArrival)
     }
 }
 
+void CheckObservationQueries()
+{
+    Fixture f;
+    f.Add(FOLDERID_Windows);
+    f.Add(FOLDERID_ComputerFolder);
+    f.ActivateNative(0);
+    shellComparisons = labelReads = 0;
+    constexpr unsigned samples = 32;
+    for (unsigned i = 0; i < samples; ++i) f.tabs.Observe();
+    auto& view = *f.browser->view.Get();
+    std::printf("INFO %u idle observations: %u folder reads, %u IFolderView queries, %u Shell comparisons, %u label reads\n",
+        samples, view.folderReads, view.folderViewQueries, shellComparisons, labelReads);
+    Check(view.folderReads == samples && view.folderViewQueries == 1 && shellComparisons == 0 && labelReads == 0,
+        "idle observation reuses view interface and preserves fresh folder reads");
+
+    view.current.reset(ILCloneFull(f.tabs.tabs_[1].folder.get()));
+    f.tabs.Observe();
+    Check(ILIsEqual(f.tabs.tabs_[0].folder.get(), view.current.get()) && labelReads == 1 && shellComparisons == 1,
+        "in-place navigation is detected on the next observation and refreshes the label");
+    f.tabs.Observe();
+    Check(labelReads == 1 && shellComparisons == 1, "same folder does not repeat metadata queries");
+
+    f.browser->view = Make<FixtureView>();
+    f.browser->view->current.reset(ILCloneFull(f.tabs.tabs_[0].folder.get()));
+    f.tabs.Observe();
+    Check(f.browser->view->folderViewQueries == 1 && f.browser->view->folderReads == 1,
+        "replacement view gets its own interface");
+    f.tabs.SetBrowser(nullptr);
+    f.tabs.SetBrowser(f.browser.Get());
+    f.tabs.Observe();
+    Check(f.browser->view->folderViewQueries == 2, "browser detach invalidates cached interface");
+}
+
+void CheckReentrantObservation()
+{
+    Fixture f;
+    f.Add(FOLDERID_ComputerFolder);
+    f.Add(FOLDERID_Windows);
+    f.Add(FOLDERID_ProgramFiles);
+    f.ActivateNative(0);
+    auto& tabs = f.tabs;
+    auto& view = *f.browser->view.Get();
+    const FolderId destination(ILCloneFull(tabs.tabs_[1].folder.get()));
+    view.duringFolderRead = [&] {
+        view.current.reset(ILCloneFull(destination.get()));
+        tabs.Observe();
+    };
+    tabs.Observe();
+    Check(ILIsEqual(tabs.tabs_[0].folder.get(), destination.get()),
+        "a reentrant observation wins over an older folder read");
+
+    tabs.CloseTabs(2, false);
+    Check(tabs.pending_ && f.browser->request, "batch close waits for a new folder read");
+    view.duringFolderRead = [&] { tabs.pending_->deadline = 0; };
+    f.Complete();
+    Check(!tabs.pending_ && tabs.tabs_.size() == 3 && tabs.recentlyClosed_.empty(),
+        "expiry during a matching folder read does not close tabs");
+}
+
 int main()
 {
     if (!HasIsolatedQaRoot()) {
@@ -311,6 +398,8 @@ int main()
     }
     CheckExpiredBatchClose(false);
     CheckExpiredBatchClose(true);
+    CheckObservationQueries();
+    CheckReentrantObservation();
     CoUninitialize();
     return timeoutFailures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

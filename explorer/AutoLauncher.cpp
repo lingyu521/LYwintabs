@@ -367,8 +367,8 @@ int RunLauncher(std::wstring_view option)
     }
     if (!shared) {
         const auto registered = RegisteredExplorerPlugin(HKEY_CURRENT_USER);
-        if (PrivateUpgradePending() ||
-                (!registered.empty() && !SameInstallPath(pluginPath, registered))) return ERROR_INSTALL_NOTUSED;
+        if (ExplorerInstallPending(HKEY_CURRENT_USER) || !SameInstallPath(pluginPath, registered))
+            return ERROR_INSTALL_NOTUSED;
     }
     SetLastError(ERROR_SUCCESS);
     Handle active(CreateMutexW(nullptr, TRUE, activeName.c_str()), CloseHandle);
