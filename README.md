@@ -28,7 +28,6 @@ LYwintabs 为 Windows 自带的文件资源管理器增加横向收藏栏和局�
 
 此预览包仅提供本地诊断导出。自行部署日志管理平台时，可按[诊断平台接入说明](docs/diagnostics-reporting.md)配置用户确认后逐条上报。
 
-![最终用户许可协议安装页](docs/assets/eula.png)
 
 ## 功能介绍
 
